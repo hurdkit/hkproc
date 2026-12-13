@@ -285,6 +285,15 @@ error_t relay_end (bool pushed, error_t err);
 int namespace_is_subprocess (struct proc *p);
 error_t namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len);
 struct proc *namespace_find_root (struct proc *);
+
+/* Shared cap for all caller-side abandon workers (translate,
+   getmsgport, ...): each abandoned worker is one leaked thread
+   blocked in its RPC, so outstanding workers are capped across
+   every abandon site, not per site.  Defined in mgt.c alongside
+   the translate worker that first used the protocol. */
+extern pthread_mutex_t translate_workers_lock;
+extern int translate_workers_live;
+#define ABANDON_MAX_WORKERS 8
 void process_has_exited (struct proc *);
 void alert_parent (struct proc *);
 void alert_parent_if_pending (struct proc *);

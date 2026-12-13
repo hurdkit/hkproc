@@ -151,6 +151,147 @@ boot_setsid (struct proc *p)
   return;
 }
 
+/* Abandon worker for the getsid cross-namespace relay (first leg
+   only; the translate leg after it is already abandon-bounded by
+   namespace_translate_pids).  Same protocol as getmsgport_worker
+   (msg.c): heap arg owns its +1s, waiter copies or abandons under
+   the shared ABANDON_MAX_WORKERS cap, inline fallback at cap. */
+struct getsid_arg
+{
+  mach_port_t namespace;
+  mach_port_t task;
+  pid_t pid_sub;
+  pid_t sid_sub;
+  error_t err;
+  int done;
+  int refs;
+  pthread_cond_t finished;
+  pthread_mutex_t lock;
+};
+
+static void *
+getsid_worker (void *argp)
+{
+  struct getsid_arg *a = argp;
+  error_t err = 0;
+
+  RELAY_RPC (a->namespace, err,
+	     (err = proc_task2pid (a->namespace, a->task, &a->pid_sub),
+	      err = err ? err
+		: proc_getsid (a->namespace, a->pid_sub, &a->sid_sub)));
+  a->err = err;
+
+  pthread_mutex_lock (&a->lock);
+  a->done = 1;
+  pthread_cond_signal (&a->finished);
+  while (a->refs > 0)
+    pthread_cond_wait (&a->finished, &a->lock);
+  pthread_mutex_unlock (&a->lock);
+
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
+  pthread_cond_destroy (&a->finished);
+  pthread_mutex_destroy (&a->lock);
+  free (a);
+  pthread_mutex_lock (&translate_workers_lock);
+  translate_workers_live--;
+  pthread_mutex_unlock (&translate_workers_lock);
+  return NULL;
+}
+
+/* Bounded first leg of the getsid relay.  Enters with global_lock
+   released, returns with it LOCKED on every path (the following
+   namespace_translate_pids call takes it unlocked and re-locks;
+   inline/inline-failure paths mirror that contract).  On success
+   *sid_out holds the SUB-namespace sid, still to be translated. */
+static error_t
+relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
+		       pid_t *sid_out)
+{
+  struct getsid_arg *a = malloc (sizeof *a);
+  struct timespec deadline;
+  pthread_t worker;
+  int spawned = 0;
+  error_t err;
+
+  if (!a)
+    {
+      pid_t pid_sub = 0, sid_sub = 0;
+      RELAY_RPC (namespace, err,
+		 (err = proc_task2pid (namespace, task, &pid_sub),
+		  err = err ? err : proc_getsid (namespace, pid_sub, &sid_sub)));
+      if (!err)
+	*sid_out = sid_sub;
+      pthread_mutex_lock (&global_lock);
+      return err;
+    }
+
+  a->namespace = namespace;
+  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
+  a->task = task;
+  mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+  a->pid_sub = 0;
+  a->sid_sub = 0;
+  a->err = 0;
+  a->done = 0;
+  a->refs = 1;
+  pthread_cond_init (&a->finished, NULL);
+  pthread_mutex_init (&a->lock, NULL);
+
+  pthread_mutex_lock (&translate_workers_lock);
+  if (translate_workers_live < ABANDON_MAX_WORKERS)
+    {
+      translate_workers_live++;
+      spawned = !pthread_create (&worker, NULL, getsid_worker, a);
+      if (!spawned)
+	translate_workers_live--;
+    }
+  pthread_mutex_unlock (&translate_workers_lock);
+
+  if (!spawned)
+    {
+      pid_t pid_sub = 0, sid_sub = 0;
+      RELAY_RPC (namespace, err,
+		 (err = proc_task2pid (namespace, task, &pid_sub),
+		  err = err ? err : proc_getsid (namespace, pid_sub, &sid_sub)));
+      if (!err)
+	*sid_out = sid_sub;
+      mach_port_deallocate (mach_task_self (), a->namespace);
+      mach_port_deallocate (mach_task_self (), a->task);
+      pthread_cond_destroy (&a->finished);
+      pthread_mutex_destroy (&a->lock);
+      free (a);
+      pthread_mutex_lock (&global_lock);
+      return err;
+    }
+
+  pthread_detach (worker);
+  clock_gettime (CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
+
+  pthread_mutex_lock (&a->lock);
+  while (!a->done)
+    {
+      err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
+      if (!a->done && (err == ETIMEDOUT || err == EINTR))
+	{
+	  a->refs = 0;
+	  pthread_cond_broadcast (&a->finished);
+	  pthread_mutex_unlock (&a->lock);
+	  pthread_mutex_lock (&global_lock);
+	  return ETIMEDOUT;
+	}
+    }
+  err = a->err;
+  if (!err)
+    *sid_out = a->sid_sub;
+  a->refs = 0;
+  pthread_cond_broadcast (&a->finished);
+  pthread_mutex_unlock (&a->lock);
+  pthread_mutex_lock (&global_lock);
+  return err;
+}
+
 /* Implement proc_getsid as described in <hurd/process.defs>. */
 kern_return_t
 S_proc_getsid (struct proc *callerp,
@@ -165,30 +306,229 @@ S_proc_getsid (struct proc *callerp,
 
   if (namespace_is_subprocess (p))
     {
-      /* Relay it to the Subhurd's proc server (if any).  */
+      /* Relay it to the Subhurd's proc server (if any).  First leg
+	 (task2pid+getsid) is abandon-bounded; the translate leg is
+	 bounded by namespace_translate_pids.  Both re-acquire
+	 global_lock, so the err paths below drop it again before
+	 translate (which also expects it unlocked). */
       error_t err;
-      pid_t pid_sub;
+      pid_t sid_sub;
 
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
+      err = relay_getsid_firstleg (p->p_task_namespace, p->p_task,
+				   &sid_sub);
       if (! err)
-        err = proc_getsid (p->p_task_namespace, pid_sub, sid);
-      if (! err)
-	/* Acquires global_lock.  */
-	err = namespace_translate_pids (p->p_task_namespace, sid, 1);
-      else
-	pthread_mutex_lock (&global_lock);
+	{
+	  /* First leg returned with global_lock held; translate
+	     expects it unlocked. */
+	  pthread_mutex_unlock (&global_lock);
+	  err = namespace_translate_pids (p->p_task_namespace, &sid_sub, 1);
+	  if (! err)
+	    {
+	      *sid = sid_sub;
+	      return 0;
+	    }
+	  /* Translate failure: lock held again, fall through. */
+	}
+      /* First-leg failure: helper already re-acquired; fall through. */
 
-      if (! err)
-	return 0;
-
-      /* Fallback.  */
+      /* Fallback (global_lock held).  */
     }
 
   *sid = p->p_pgrp->pg_session->s_sid;
   return 0;
+}
+
+/* Abandon worker for the pid-array relays (getsessionpids,
+   getsessionpgids, getpgrppids share this shape; WHICH selects
+   the RPC).  Same protocol as getmsgport_worker (msg.c), with
+   one buffer rule: the worker starts from arr=NULL/n=0 so the
+   stub allocates a fresh buffer it owns outright.  The caller's
+   MIG receive buffer is never touched by the worker (after an
+   abandon the caller returns and that buffer's lifetime ends).
+   On success the waiter adopts arr/n (zeroing the worker's
+   pointers); on error/abandon the worker deallocates.  The
+   translate leg after the relay is already abandon-bounded. */
+enum pidarray_which { PA_SESSIONPIDS, PA_SESSIONPGIDS, PA_PGRPPIDS };
+
+struct pidarray_arg
+{
+  mach_port_t namespace;
+  mach_port_t task;
+  pid_t pid_sub;
+  pid_t *arr;
+  mach_msg_type_number_t n;
+  int which;
+  error_t err;
+  int done;
+  int refs;
+  pthread_cond_t finished;
+  pthread_mutex_t lock;
+};
+
+static void *
+pidarray_worker (void *argp)
+{
+  struct pidarray_arg *a = argp;
+  error_t err = 0;
+
+  RELAY_RPC (a->namespace, err,
+	     (err = proc_task2pid (a->namespace, a->task, &a->pid_sub),
+	      err = err ? err
+		: (a->which == PA_SESSIONPIDS
+		   ? proc_getsessionpids (a->namespace, a->pid_sub,
+					  &a->arr, &a->n)
+		   : a->which == PA_SESSIONPGIDS
+		     ? proc_getsessionpgids (a->namespace, a->pid_sub,
+					     &a->arr, &a->n)
+		     : proc_getpgrppids (a->namespace, a->pid_sub,
+					 &a->arr, &a->n))));
+  a->err = err;
+
+  pthread_mutex_lock (&a->lock);
+  a->done = 1;
+  pthread_cond_signal (&a->finished);
+  while (a->refs > 0)
+    pthread_cond_wait (&a->finished, &a->lock);
+  pthread_mutex_unlock (&a->lock);
+
+  if (a->arr)
+    vm_deallocate (mach_task_self (), (vm_address_t) a->arr,
+		   a->n * sizeof (pid_t));
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
+  pthread_cond_destroy (&a->finished);
+  pthread_mutex_destroy (&a->lock);
+  free (a);
+  pthread_mutex_lock (&translate_workers_lock);
+  translate_workers_live--;
+  pthread_mutex_unlock (&translate_workers_lock);
+  return NULL;
+}
+
+/* Bounded first leg of a pid-array relay.  Enters with global_lock
+   released, returns with it LOCKED on every path.  On success
+   *arr_out/*n_out own the worker's freshly allocated array
+   (sub-namespace ids, still to be translated by the caller).
+   On any failure the caller's own *pids/*npidsp are untouched,
+   so the local fallback sees its original buffer. */
+static error_t
+relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
+		pid_t **arr_out, mach_msg_type_number_t *n_out)
+{
+  struct pidarray_arg *a = malloc (sizeof *a);
+  struct timespec deadline;
+  pthread_t worker;
+  int spawned = 0;
+  error_t err;
+
+  if (!a)
+    {
+      /* Inline: hand the stub a scratch NULL/0 pair, adopt only
+	 on success (caller buffer stays pristine for fallback). */
+      pid_t pid_sub = 0;
+      pid_t *arr = NULL;
+      mach_msg_type_number_t n = 0;
+      RELAY_RPC (namespace, err,
+		 (err = proc_task2pid (namespace, task, &pid_sub),
+		  err = err ? err
+		    : (which == PA_SESSIONPIDS
+		       ? proc_getsessionpids (namespace, pid_sub, &arr, &n)
+		       : which == PA_SESSIONPGIDS
+			 ? proc_getsessionpgids (namespace, pid_sub, &arr, &n)
+			 : proc_getpgrppids (namespace, pid_sub, &arr, &n))));
+      if (!err)
+	{ *arr_out = arr; *n_out = n; }
+      else if (arr)
+	vm_deallocate (mach_task_self (), (vm_address_t) arr,
+		       n * sizeof (pid_t));
+      pthread_mutex_lock (&global_lock);
+      return err;
+    }
+
+  a->namespace = namespace;
+  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
+  a->task = task;
+  mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+  a->pid_sub = 0;
+  a->arr = NULL;
+  a->n = 0;
+  a->which = which;
+  a->err = 0;
+  a->done = 0;
+  a->refs = 1;
+  pthread_cond_init (&a->finished, NULL);
+  pthread_mutex_init (&a->lock, NULL);
+
+  pthread_mutex_lock (&translate_workers_lock);
+  if (translate_workers_live < ABANDON_MAX_WORKERS)
+    {
+      translate_workers_live++;
+      spawned = !pthread_create (&worker, NULL, pidarray_worker, a);
+      if (!spawned)
+	translate_workers_live--;
+    }
+  pthread_mutex_unlock (&translate_workers_lock);
+
+  if (!spawned)
+    {
+      pid_t pid_sub = 0;
+      pid_t *arr = NULL;
+      mach_msg_type_number_t n = 0;
+      RELAY_RPC (namespace, err,
+		 (err = proc_task2pid (namespace, task, &pid_sub),
+		  err = err ? err
+		    : (which == PA_SESSIONPIDS
+		       ? proc_getsessionpids (namespace, pid_sub, &arr, &n)
+		       : which == PA_SESSIONPGIDS
+			 ? proc_getsessionpgids (namespace, pid_sub, &arr, &n)
+			 : proc_getpgrppids (namespace, pid_sub, &arr, &n))));
+      if (!err)
+	{ *arr_out = arr; *n_out = n; }
+      else if (arr)
+	vm_deallocate (mach_task_self (), (vm_address_t) arr,
+		       n * sizeof (pid_t));
+      mach_port_deallocate (mach_task_self (), a->namespace);
+      mach_port_deallocate (mach_task_self (), a->task);
+      pthread_cond_destroy (&a->finished);
+      pthread_mutex_destroy (&a->lock);
+      free (a);
+      pthread_mutex_lock (&global_lock);
+      return err;
+    }
+
+  pthread_detach (worker);
+  clock_gettime (CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
+
+  pthread_mutex_lock (&a->lock);
+  while (!a->done)
+    {
+      err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
+      if (!a->done && (err == ETIMEDOUT || err == EINTR))
+	{
+	  a->refs = 0;
+	  pthread_cond_broadcast (&a->finished);
+	  pthread_mutex_unlock (&a->lock);
+	  pthread_mutex_lock (&global_lock);
+	  return ETIMEDOUT;
+	}
+    }
+  err = a->err;
+  if (!err)
+    {
+      *arr_out = a->arr;
+      *n_out = a->n;
+      a->arr = NULL;
+      a->n = 0;
+    }
+  a->refs = 0;
+  pthread_cond_broadcast (&a->finished);
+  pthread_mutex_unlock (&a->lock);
+  pthread_mutex_lock (&global_lock);
+  return err;
 }
 
 /* Implement proc_getsessionpids as described in <hurd/process.defs>. */
@@ -210,26 +550,32 @@ S_proc_getsessionpids (struct proc *callerp,
   p = pid_find (sid);
   if (namespace_is_subprocess (p))
     {
-      /* Relay it to the Subhurd's proc server (if any).  */
+      /* Relay it (abandon-bounded first leg; translate after it
+	 is already bounded).  Helper re-acquires global_lock. */
       error_t err;
-      pid_t pid_sub;
+      pid_t *relay_arr = NULL;
+      mach_msg_type_number_t relay_n = 0;
 
-      /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
-
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
+      err = relay_pidarray (p->p_task_namespace, p->p_task,
+			    PA_SESSIONPIDS, &relay_arr, &relay_n);
       if (! err)
-        err = proc_getsessionpids (p->p_task_namespace, pid_sub, pids, npidsp);
+	{
+	  pthread_mutex_unlock (&global_lock);
+	  err = namespace_translate_pids (p->p_task_namespace,
+					  relay_arr, relay_n);
+	}
       if (! err)
-	/* Acquires global_lock.  */
-	err = namespace_translate_pids (p->p_task_namespace, *pids, *npidsp);
-      else
-	pthread_mutex_lock (&global_lock);
+	{
+	  *pids = relay_arr;
+	  *npidsp = relay_n;
+	  return 0;
+	}
+      if (relay_arr)
+	vm_deallocate (mach_task_self (), (vm_address_t) relay_arr,
+		       relay_n * sizeof (pid_t));
 
-      if (! err)
-	return 0;
-
-      /* Fallback.  */
+      /* Fallback (global_lock held; caller buffer untouched).  */
     }
 
   s = session_find (sid);
@@ -281,26 +627,31 @@ S_proc_getsessionpgids (struct proc *callerp,
   p = pid_find (sid);
   if (namespace_is_subprocess (p))
     {
-      /* Relay it to the Subhurd's proc server (if any).  */
+      /* Relay it (abandon-bounded first leg; see getsessionpids). */
       error_t err;
-      pid_t pid_sub;
+      pid_t *relay_arr = NULL;
+      mach_msg_type_number_t relay_n = 0;
 
-      /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
-
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
+      err = relay_pidarray (p->p_task_namespace, p->p_task,
+			    PA_SESSIONPGIDS, &relay_arr, &relay_n);
       if (! err)
-        err = proc_getsessionpgids (p->p_task_namespace, pid_sub, pgids, npgidsp);
+	{
+	  pthread_mutex_unlock (&global_lock);
+	  err = namespace_translate_pids (p->p_task_namespace,
+					  relay_arr, relay_n);
+	}
       if (! err)
-	/* Acquires global_lock.  */
-	err = namespace_translate_pids (p->p_task_namespace, *pgids, *npgidsp);
-      else
-	pthread_mutex_lock (&global_lock);
+	{
+	  *pgids = relay_arr;
+	  *npgidsp = relay_n;
+	  return 0;
+	}
+      if (relay_arr)
+	vm_deallocate (mach_task_self (), (vm_address_t) relay_arr,
+		       relay_n * sizeof (pid_t));
 
-      if (! err)
-	return 0;
-
-      /* Fallback.  */
+      /* Fallback (global_lock held; caller buffer untouched).  */
     }
 
   s = session_find (sid);
@@ -346,26 +697,31 @@ S_proc_getpgrppids (struct proc *callerp,
   p = pid_find (pgid);
   if (namespace_is_subprocess (p))
     {
-      /* Relay it to the Subhurd's proc server (if any).  */
+      /* Relay it (abandon-bounded first leg; see getsessionpids). */
       error_t err;
-      pid_t pid_sub;
+      pid_t *relay_arr = NULL;
+      mach_msg_type_number_t relay_n = 0;
 
-      /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
-
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
+      err = relay_pidarray (p->p_task_namespace, p->p_task,
+			    PA_PGRPPIDS, &relay_arr, &relay_n);
       if (! err)
-        err = proc_getpgrppids (p->p_task_namespace, pid_sub, pids, npidsp);
+	{
+	  pthread_mutex_unlock (&global_lock);
+	  err = namespace_translate_pids (p->p_task_namespace,
+					  relay_arr, relay_n);
+	}
       if (! err)
-	/* Acquires global_lock.  */
-	err = namespace_translate_pids (p->p_task_namespace, *pids, *npidsp);
-      else
-	pthread_mutex_lock (&global_lock);
+	{
+	  *pids = relay_arr;
+	  *npidsp = relay_n;
+	  return 0;
+	}
+      if (relay_arr)
+	vm_deallocate (mach_task_self (), (vm_address_t) relay_arr,
+		       relay_n * sizeof (pid_t));
 
-      if (! err)
-	return 0;
-
-      /* Fallback.  */
+      /* Fallback (global_lock held; caller buffer untouched).  */
     }
 
   if (pgid == 0)

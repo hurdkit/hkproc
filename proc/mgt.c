@@ -1011,36 +1011,215 @@ namespace_is_subprocess (struct proc *p)
 
    Conditions: global_lock is unlocked before calling, and is locked
    afterwards.  */
+/* Worker for namespace_translate_pids: runs the pid2task batch on a
+   detached thread so the caller can bound its wait.  All buffers the
+   loop touches live in this heap arg (the caller's pids array may be
+   a stack variable that dies when the caller times out), and the arg
+   holds its own +1 on the namespace port for the same reason.  The
+   lifetime protocol mirrors relay_send_bounded: the waiter holds
+   refs=1 until it either copies the results (done) or abandons
+   (refs=0); the worker frees the arg only after refs reaches 0.
+
+   Abandoned workers stay blocked in their RPC until the inner proc
+   replies or dies, so outstanding workers are capped: past the cap
+   the caller runs the batch inline (interrupt-bounded only, the
+   pre-abandon behavior) instead of leaking another thread+arg+right
+   per call against a permanently wedged namespace. */
+/* Cap is ABANDON_MAX_WORKERS (proc.h): one cap shared by all
+   abandon sites, so translate workers + relay abandon workers
+   together cannot exceed it. */
+pthread_mutex_t translate_workers_lock = PTHREAD_MUTEX_INITIALIZER;
+int translate_workers_live;
+
+struct translate_arg
+{
+  mach_port_t namespace;
+  pid_t *sub_pids;
+  task_t *tasks;
+  size_t len;
+  int done;
+  int refs;
+  pthread_cond_t finished;
+  pthread_mutex_t lock;
+};
+
+static void *
+translate_worker (void *argp)
+{
+  struct translate_arg *a = argp;
+  size_t i;
+  error_t err = 0;
+
+  /* One bracket for the whole batch: each pid2task is a relay RPC
+     to the same namespace, so a single watchdog guards them all
+     instead of one thread per pid.  The watchdog interrupt usually
+     cancels the wedged call promptly; the caller's abandonment is
+     the backstop for a namespace proc that never processes it
+     (stopped task, wedged forwarder). */
+  RELAY_RPC (a->namespace, err,
+	     ({ for (i = 0; i < a->len; i++)
+		  err = proc_pid2task (a->namespace, a->sub_pids[i],
+				       &a->tasks[i]);
+		err = 0; }));
+
+  pthread_mutex_lock (&a->lock);
+  a->done = 1;
+  pthread_cond_signal (&a->finished);
+  while (a->refs > 0)
+    pthread_cond_wait (&a->finished, &a->lock);
+  pthread_mutex_unlock (&a->lock);
+
+  /* Abandoned (or finished and copied-from): release any task
+     rights the loop obtained that the waiter did not consume.
+     On the copied path the waiter cleared tasks[] entries it took
+     by deallocating them itself and zeroing the slots first. */
+  for (i = 0; i < a->len; i++)
+    if (MACH_PORT_VALID (a->tasks[i]))
+      mach_port_deallocate (mach_task_self (), a->tasks[i]);
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  free (a->sub_pids);
+  free (a->tasks);
+  pthread_cond_destroy (&a->finished);
+  pthread_mutex_destroy (&a->lock);
+  free (a);
+  pthread_mutex_lock (&translate_workers_lock);
+  translate_workers_live--;
+  pthread_mutex_unlock (&translate_workers_lock);
+  return NULL;
+}
+
 error_t
 namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
 {
-  size_t i;
-  task_t *tasks;
+  struct translate_arg *a = malloc (sizeof *a);
+  struct timespec deadline;
+  pthread_t worker;
+  int err;
 
-  tasks = calloc (pids_len, sizeof *tasks);
-  if (tasks == NULL)
+  if (a == NULL)
     {
       pthread_mutex_lock (&global_lock);
       return ENOMEM;
     }
+  a->tasks = calloc (pids_len, sizeof *a->tasks);
+  a->sub_pids = malloc (pids_len * sizeof *a->sub_pids);
+  if (a->tasks == NULL || a->sub_pids == NULL)
+    {
+      free (a->tasks);
+      free (a->sub_pids);
+      free (a);
+      pthread_mutex_lock (&global_lock);
+      return ENOMEM;
+    }
+  memcpy (a->sub_pids, pids, pids_len * sizeof *a->sub_pids);
+  a->namespace = namespace;
+  /* The worker's own right: the name must stay valid while it runs,
+     including after this caller has timed out and returned. */
+  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
+  a->len = pids_len;
+  a->done = 0;
+  a->refs = 1;
+  pthread_cond_init (&a->finished, NULL);
+  pthread_mutex_init (&a->lock, NULL);
 
-  for (i = 0; i < pids_len; i++)
-    /* We handle errors by checking each returned task.  */
-    proc_pid2task (namespace, pids[i], &tasks[i]);
+  /* Claim a worker slot under the cap; at the cap (or on spawn
+     failure) run inline below instead of leaking another thread
+     against a wedged namespace. */
+  int spawned = 0;
+  pthread_mutex_lock (&translate_workers_lock);
+  if (translate_workers_live < ABANDON_MAX_WORKERS)
+    {
+      translate_workers_live++;
+      spawned = ! pthread_create (&worker, NULL, translate_worker, a);
+      if (! spawned)
+	translate_workers_live--;
+    }
+  pthread_mutex_unlock (&translate_workers_lock);
+  if (! spawned)
+    {
+      /* At cap or spawn failure: fall back to running inline
+	 (interrupt-bounded only, as before abandonment existed)
+	 rather than failing the call. */
+      size_t i;
+      error_t werr = 0;
+
+      RELAY_RPC (namespace, werr,
+		 ({ for (i = 0; i < pids_len; i++)
+		      werr = proc_pid2task (namespace, pids[i],
+					    &a->tasks[i]);
+		    werr = 0; }));
+    }
+  else
+    {
+      pthread_detach (worker);
+
+      /* Bound the wait just past the watchdog's first interrupt
+	 (RELAY_TIMEOUT_SECS), so the common case still completes
+	 through the interrupt path with results in hand. */
+      clock_gettime (CLOCK_REALTIME, &deadline);
+      deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
+
+      pthread_mutex_lock (&a->lock);
+      /* Loop on spurious wakeups: only done or a real timeout may
+	 release us, never a bare wakeup with the worker mid-loop
+	 (copying then would read tasks[] under the writer). */
+      while (! a->done)
+	{
+	  err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
+	  if (! a->done && (err == ETIMEDOUT || err == EINTR))
+	    {
+	      /* Abandon: the worker owns the arg from here; it
+		 releases any rights it eventually obtains.  Report
+		 a timeout so callers take their fallback path. */
+	      a->refs = 0;
+	      pthread_cond_broadcast (&a->finished);
+	      pthread_mutex_unlock (&a->lock);
+	      /* The worker drops the arg's namespace ref in its
+		 cleanup. */
+	      pthread_mutex_lock (&global_lock);
+	      return ETIMEDOUT;
+	    }
+	}
+      /* Done: results are ours to copy while refs still pins the
+	 arg; zero each consumed slot so the worker's cleanup does
+	 not deallocate a second time. */
+      pthread_mutex_unlock (&a->lock);
+    }
 
   pthread_mutex_lock (&global_lock);
 
-  for (i = 0; i < pids_len; i++)
-    if (MACH_PORT_VALID (tasks[i]))
-      {
-        struct proc *p = task_find_nocreate (tasks[i]);
-        mach_port_deallocate (mach_task_self (), tasks[i]);
-        pids[i] = p ? p->p_pid : (pid_t) -1;
-      }
-    else
-      pids[i] = (pid_t) -1;
+  {
+    size_t i;
 
-  free (tasks);
+    for (i = 0; i < pids_len; i++)
+      if (MACH_PORT_VALID (a->tasks[i]))
+	{
+	  struct proc *p = task_find_nocreate (a->tasks[i]);
+	  mach_port_deallocate (mach_task_self (), a->tasks[i]);
+	  a->tasks[i] = MACH_PORT_NULL;
+	  pids[i] = p ? p->p_pid : (pid_t) -1;
+	}
+      else
+	pids[i] = (pid_t) -1;
+  }
+
+  /* Release the waiter's ref; a spawned worker frees the arg once
+     it observes refs==0 (after done, it is only waiting for this). */
+  pthread_mutex_lock (&a->lock);
+  a->refs = 0;
+  pthread_cond_broadcast (&a->finished);
+  pthread_mutex_unlock (&a->lock);
+  if (! spawned)
+    {
+      /* Inline fallback ran the loop itself: no worker exists to
+	 free the arg, so do it here. */
+      mach_port_deallocate (mach_task_self (), namespace);
+      free (a->sub_pids);
+      free (a->tasks);
+      pthread_cond_destroy (&a->finished);
+      pthread_mutex_destroy (&a->lock);
+      free (a);
+    }
   return 0;
 }
 
@@ -1288,6 +1467,30 @@ add_tasks (task_t task)
       mach_port_deallocate (mach_task_self (), psets[i]);
     }
   munmap (psets, npsets * sizeof (mach_port_t));
+
+  if (!foundp && task)
+    {
+      /* The scan missed the very task we were asked for.  A
+	 just-created task may not appear in any processor set's
+	 task list yet (observed in nested subhurd kernels, where
+	 pset registration lags task_create), so the enumeration
+	 misses it and proc_task2proc fails ESRCH, killing a forking
+	 process in glibc _Fork (measured live: lk3 sshd's first
+	 fork, issued immediately after exec, dies this way while
+	 shell forks later in the same namespace succeed, once the
+	 task has aged into the list).  The caller handed us a
+	 valid task port, which is all entry creation needs:
+	 create the entry directly from it instead of reporting
+	 ESRCH for a task that demonstrably exists.  The extra send
+	 right keeps the name (and the entry's hash key) stable for
+	 the entry's lifetime; complete_proc's death notification
+	 watches the same port. */
+      foundp = new_proc (task);
+      if (foundp)
+	mach_port_mod_refs (mach_task_self (), task,
+			    MACH_PORT_RIGHT_SEND, +1);
+    }
+
   return foundp;
 }
 
@@ -1518,10 +1721,120 @@ rollback_new_proc (struct proc *childp, int namespace_copied)
    an essential server. */
 #define RELAY_MAX_ATTEMPTS 3
 
+/* mach_notify_new_task is one-way (no reply), so an interrupt
+   cannot abort it at the destination; relay_send_bounded instead
+   bounds the wait for the send itself.  A timeout there still
+   delivers (the detached sender keeps its rights), so it returns
+   success; only a genuinely dead destination (see
+   relay_dest_dead) retries/drops. */
+#define RELAY_WATCHDOG_ERR ECONNRESET
+
 static int
 relay_dest_dead (error_t err)
 {
-  return err == KERN_INVALID_RIGHT || err == MACH_SEND_INVALID_DEST;
+  return err == KERN_INVALID_RIGHT || err == MACH_SEND_INVALID_DEST
+    || err == RELAY_WATCHDOG_ERR;
+}
+
+struct relay_send_arg
+{
+  mach_port_t namespace;
+  mach_port_t task;
+  mach_port_t parent;
+  error_t err;
+  int done;
+  int refs;	/* waiter holds 1 until it stops touching the arg */
+  pthread_cond_t finished;
+  pthread_mutex_t lock;
+};
+
+static void *
+relay_send_thread (void *arg)
+{
+  struct relay_send_arg *a = arg;
+
+  a->err = mach_notify_new_task (a->namespace, a->task, a->parent);
+  pthread_mutex_lock (&a->lock);
+  a->done = 1;
+  pthread_cond_signal (&a->finished);
+  /* Block until the waiter republishes ownership (ref drops to
+     zero in relay_send_bounded under this same lock, or the
+     waiter already abandoned us at timeout) before destroying
+     the cond/mutex the waiter may still be using. */
+  while (a->refs > 0)
+    pthread_cond_wait (&a->finished, &a->lock);
+  pthread_mutex_unlock (&a->lock);
+  pthread_cond_destroy (&a->finished);
+  pthread_mutex_destroy (&a->lock);
+  free (a);
+  return NULL;
+}
+
+static error_t
+relay_send_bounded (mach_port_t namespace, mach_port_t task, mach_port_t parent)
+{
+  struct relay_send_arg *a = malloc (sizeof *a);
+  struct timespec deadline;
+  pthread_t send_thread;
+  int err;
+
+  if (! a)
+    /* Out of memory: fall back to the unbounded send, matching
+       the pre-watchdog behavior. */
+    return mach_notify_new_task (namespace, task, parent);
+
+  a->namespace = namespace;
+  a->task = task;
+  a->parent = parent;
+  a->err = 0;
+  a->done = 0;
+  a->refs = 1;
+  pthread_cond_init (&a->finished, NULL);
+  pthread_mutex_init (&a->lock, NULL);
+
+  if (pthread_create (&send_thread, NULL, relay_send_thread, a))
+    {
+      pthread_cond_destroy (&a->finished);
+      pthread_mutex_destroy (&a->lock);
+      free (a);
+      return mach_notify_new_task (namespace, task, parent);
+    }
+  pthread_detach (send_thread);
+
+  clock_gettime (CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += RELAY_TIMEOUT_SECS;
+
+  /* One-way message: there is no reply to interrupt, so the bound
+     is purely "stop waiting for the send to complete".  On
+     timeout the detached thread keeps sending with its abandoned
+     rights and the notification still lands (late linkage is
+     tolerated: proc_child reports EBUSY for an already-linked
+     child), so timeout returns success, matching the
+     pre-watchdog unbounded send.  Returning an error here would
+     retry and then DROP the notification after RELAY_MAX_ATTEMPTS,
+     leaving the child parked under init and wedging whatever
+     waits on its linkage (measured live: boot storms fill the
+     namespace port queue behind the single-threaded boot
+     forwarder, every send times out, and nested boots hang in
+     their first settrans). */
+  pthread_mutex_lock (&a->lock);
+  err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
+  if (! a->done && (err == ETIMEDOUT || err == EINTR))
+    {
+      /* Abandon the wait: drop our ref and wake the sender so it
+	 can destroy/free the arg itself once its send completes.
+	 EINTR (this thread was cancelled) takes the same path: the
+	 abandoned send still delivers the notification. */
+      a->refs = 0;
+      pthread_cond_broadcast (&a->finished);
+      pthread_mutex_unlock (&a->lock);
+      return 0;
+    }
+  err = a->err;
+  a->refs = 0;
+  pthread_cond_broadcast (&a->finished);
+  pthread_mutex_unlock (&a->lock);
+  return err;
 }
 
 /* Rate-limited logging for dropped relays: under boot/teardown
@@ -1664,7 +1977,13 @@ S_mach_notify_new_task (struct port_info *notify,
 		  break;
 		}
 	    }
-	  err = mach_notify_new_task (childp->p_task_namespace, task, parent);
+	  /* Bound the send: a wedged namespace forwarder would
+	     otherwise block this demuxer thread (and, under
+	     global_lock, the whole namespace) forever.  The send
+	     runs on a detached thread; on timeout it is abandoned
+	     with its rights, and the loop's retry/drop logic takes
+	     the synthetic error.  */
+	  err = relay_send_bounded (childp->p_task_namespace, task, parent);
 	  if (!err)
 	    return 0;
 	  if (!relay_dest_dead (err))
