@@ -1062,12 +1062,8 @@ translate_worker (void *argp)
 				       &a->tasks[i]);
 		err = 0; }));
 
-  pthread_mutex_lock (&a->lock);
-  a->done = 1;
-  pthread_cond_signal (&a->finished);
-  while (a->refs > 0)
-    pthread_cond_wait (&a->finished, &a->lock);
-  pthread_mutex_unlock (&a->lock);
+  abandon_worker_finish (&a->done, &a->refs,
+  			 &a->finished, &a->lock);
 
   /* Abandoned (or finished and copied-from): release any task
      rights the loop obtained that the waiter did not consume.
@@ -1743,16 +1739,8 @@ relay_send_thread (void *arg)
   struct relay_send_arg *a = arg;
 
   a->err = mach_notify_new_task (a->namespace, a->task, a->parent);
-  pthread_mutex_lock (&a->lock);
-  a->done = 1;
-  pthread_cond_signal (&a->finished);
-  /* Block until the waiter republishes ownership (ref drops to
-     zero in relay_send_bounded under this same lock, or the
-     waiter already abandoned us at timeout) before destroying
-     the cond/mutex the waiter may still be using. */
-  while (a->refs > 0)
-    pthread_cond_wait (&a->finished, &a->lock);
-  pthread_mutex_unlock (&a->lock);
+  abandon_worker_finish (&a->done, &a->refs,
+  			 &a->finished, &a->lock);
   /* Drop the sender's own +1s (null-safe: taken refs only, see
      abandon_take_ref).  The one-way stub already consumed its
      message copies by the time the send returned. */

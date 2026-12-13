@@ -146,6 +146,7 @@ static unsigned long relay_watchdog_failures;
 static unsigned relay_free_stack[RELAY_NSLOTS];
 static unsigned relay_free_count;
 static pthread_key_t relay_slot_key;
+static int relay_slot_key_ok;
 static pthread_once_t relay_slot_key_once = PTHREAD_ONCE_INIT;
 
 static void
@@ -172,7 +173,11 @@ relay_slot_release (void *arg)
 static void
 relay_slot_make_key (void)
 {
-  pthread_key_create (&relay_slot_key, relay_slot_release);
+  /* Only register recycling when the key really exists: the
+     static key is 0, which pthread_once failure would otherwise
+     alias to some other subsystem's key. */
+  relay_slot_key_ok =
+    pthread_key_create (&relay_slot_key, relay_slot_release) == 0;
 }
 
 static uint64_t
@@ -376,7 +381,9 @@ relay_begin (mach_port_t port)
 	 legitimate slot 0 is distinguishable from unset).  If key
 	 creation failed above the slot simply never recycles,
 	 the pre-recycling behavior. */
-      pthread_setspecific (relay_slot_key, (void *) (uintptr_t) (idx + 1));
+      if (relay_slot_key_ok)
+	pthread_setspecific (relay_slot_key,
+			     (void *) (uintptr_t) (idx + 1));
     }
 
   pthread_mutex_lock (&relay_slots_lock);

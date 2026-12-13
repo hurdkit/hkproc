@@ -168,12 +168,8 @@ getmsgport_worker (void *argp)
 		: proc_getmsgport (a->namespace, a->pid_sub, &a->msgport)));
   a->err = err;
 
-  pthread_mutex_lock (&a->lock);
-  a->done = 1;
-  pthread_cond_signal (&a->finished);
-  while (a->refs > 0)
-    pthread_cond_wait (&a->finished, &a->lock);
-  pthread_mutex_unlock (&a->lock);
+  abandon_worker_finish (&a->done, &a->refs,
+  			 &a->finished, &a->lock);
 
   if (MACH_PORT_VALID (a->msgport))
     mach_port_deallocate (mach_task_self (), a->msgport);
@@ -324,12 +320,9 @@ S_proc_getmsgport (struct proc *callerp,
       if (MACH_PORT_VALID (relay_msgport))
 	mach_port_deallocate (mach_task_self (), relay_msgport);
 
-      /* Fallback (global_lock held again).  Revalidate the record under the re-acquired global_lock: it was
-	looked up before the lock was dropped for the relay, and the
-	exit path (complete_exit, also under global_lock) may have
-	removed and freed it meanwhile.  Re-find returns NULL for a
-	gone record; a recycled pid answers for its new holder,
-	which is the correct pid-keyed semantics. */
+      /* Fallback record revalidated under the re-acquired
+         global_lock (see the task2proc fallback: the exit
+         path may have freed it during the relay). */
       p = pid_find_allow_zombie (pid);
     }
 

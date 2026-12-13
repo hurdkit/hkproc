@@ -325,6 +325,22 @@ abandon_wait (int *done, int *refs, pthread_cond_t *finished,
   return true;
 }
 
+/* Worker-side publish tail shared by every abandon worker: mark
+   done, wake the waiter, then wait until it copies results or
+   abandons (refs drops to 0 under LOCK).  Returns with the arg
+   exclusively ours to clean up.  The mirror of abandon_wait. */
+static inline void
+abandon_worker_finish (int *done, int *refs, pthread_cond_t *finished,
+		       pthread_mutex_t *lock)
+{
+  pthread_mutex_lock (lock);
+  *done = 1;
+  pthread_cond_signal (finished);
+  while (*refs > 0)
+    pthread_cond_wait (finished, lock);
+  pthread_mutex_unlock (lock);
+}
+
 /* Take the worker's own +1 on PORT for an abandon arg, or return
    MACH_PORT_NULL on failure.  Failure means the name is already
    dead in our table (the owning proc's exit path dropped the last

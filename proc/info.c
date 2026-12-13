@@ -148,12 +148,8 @@ task2proc_worker (void *argp)
 	     err = proc_task2proc (a->namespace, a->task, &a->outproc));
   a->err = err;
 
-  pthread_mutex_lock (&a->lock);
-  a->done = 1;
-  pthread_cond_signal (&a->finished);
-  while (a->refs > 0)
-    pthread_cond_wait (&a->finished, &a->lock);
-  pthread_mutex_unlock (&a->lock);
+  abandon_worker_finish (&a->done, &a->refs,
+  			 &a->finished, &a->lock);
 
   if (MACH_PORT_VALID (a->outproc))
     mach_port_deallocate (mach_task_self (), a->outproc);
@@ -358,12 +354,9 @@ S_proc_pid2proc (struct proc *callerp,
       if (MACH_PORT_VALID (relay_out))
 	mach_port_deallocate (mach_task_self (), relay_out);
 
-      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
-	looked up before the lock was dropped for the relay, and the
-	exit path (complete_exit, also under global_lock) may have
-	removed and freed it meanwhile.  Re-find returns NULL for a
-	gone record; a recycled pid answers for its new holder,
-	which is the correct pid-keyed semantics. */
+      /* Fallback record revalidated under the re-acquired
+         global_lock (see the task2proc fallback: the exit
+         path may have freed it during the relay). */
       p = pid_find_allow_zombie (pid);
       if (!p)
 	return ESRCH;
@@ -583,12 +576,8 @@ strarray_worker (void *argp)
 				      &a->buf, &a->len))));
   a->err = err;
 
-  pthread_mutex_lock (&a->lock);
-  a->done = 1;
-  pthread_cond_signal (&a->finished);
-  while (a->refs > 0)
-    pthread_cond_wait (&a->finished, &a->lock);
-  pthread_mutex_unlock (&a->lock);
+  abandon_worker_finish (&a->done, &a->refs,
+  			 &a->finished, &a->lock);
 
   if (a->buf)
     vm_deallocate (mach_task_self (), (vm_address_t) a->buf, a->len);
@@ -732,12 +721,9 @@ S_proc_getprocargs (struct proc *callerp,
       if (relay_buf)
 	vm_deallocate (mach_task_self (), (vm_address_t) relay_buf, relay_len);
 
-      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
-	looked up before the lock was dropped for the relay, and the
-	exit path (complete_exit, also under global_lock) may have
-	removed and freed it meanwhile.  Re-find returns NULL for a
-	gone record; a recycled pid answers for its new holder,
-	which is the correct pid-keyed semantics. */
+      /* Fallback record revalidated under the re-acquired
+         global_lock (see the task2proc fallback: the exit
+         path may have freed it during the relay). */
       p = pid_find (pid);
       if (!p)
 	return ESRCH;
@@ -780,12 +766,9 @@ S_proc_getprocenv (struct proc *callerp,
       if (relay_buf)
 	vm_deallocate (mach_task_self (), (vm_address_t) relay_buf, relay_len);
 
-      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
-	looked up before the lock was dropped for the relay, and the
-	exit path (complete_exit, also under global_lock) may have
-	removed and freed it meanwhile.  Re-find returns NULL for a
-	gone record; a recycled pid answers for its new holder,
-	which is the correct pid-keyed semantics. */
+      /* Fallback record revalidated under the re-acquired
+         global_lock (see the task2proc fallback: the exit
+         path may have freed it during the relay). */
       p = pid_find (pid);
       if (!p)
 	return ESRCH;
@@ -852,12 +835,8 @@ procinfo_worker (void *argp)
 		: 0));
   a->err = err;
 
-  pthread_mutex_lock (&a->lock);
-  a->done = 1;
-  pthread_cond_signal (&a->finished);
-  while (a->refs > 0)
-    pthread_cond_wait (&a->finished, &a->lock);
-  pthread_mutex_unlock (&a->lock);
+  abandon_worker_finish (&a->done, &a->refs,
+  			 &a->finished, &a->lock);
 
   if (MACH_PORT_VALID (a->t_ppid))
     mach_port_deallocate (mach_task_self (), a->t_ppid);
@@ -1175,12 +1154,9 @@ S_proc_getprocinfo (struct proc *callerp,
 	  *waits_len = 0;
 	}
 
-      /* Fallback (global_lock held by helper).  Revalidate the record under the re-acquired global_lock: it was
-	looked up before the lock was dropped for the relay, and the
-	exit path (complete_exit, also under global_lock) may have
-	removed and freed it meanwhile.  Re-find returns NULL for a
-	gone record; a recycled pid answers for its new holder,
-	which is the correct pid-keyed semantics. */
+      /* Fallback record revalidated under the re-acquired
+         global_lock (see the task2proc fallback: the exit
+         path may have freed it during the relay). */
       p = pid_find (pid);
       if (!p)
 	return ESRCH;
@@ -1465,12 +1441,8 @@ loginid_worker (void *argp)
 		: proc_getloginid (a->namespace, a->pid_sub, &a->leader_sub)));
   a->err = err;
 
-  pthread_mutex_lock (&a->lock);
-  a->done = 1;
-  pthread_cond_signal (&a->finished);
-  while (a->refs > 0)
-    pthread_cond_wait (&a->finished, &a->lock);
-  pthread_mutex_unlock (&a->lock);
+  abandon_worker_finish (&a->done, &a->refs,
+  			 &a->finished, &a->lock);
 
   mach_port_deallocate (mach_task_self (), a->namespace);
   mach_port_deallocate (mach_task_self (), a->task);
@@ -1510,12 +1482,8 @@ loginpids_worker (void *argp)
 				     &a->arr, &a->n)));
   a->err = err;
 
-  pthread_mutex_lock (&a->lock);
-  a->done = 1;
-  pthread_cond_signal (&a->finished);
-  while (a->refs > 0)
-    pthread_cond_wait (&a->finished, &a->lock);
-  pthread_mutex_unlock (&a->lock);
+  abandon_worker_finish (&a->done, &a->refs,
+  			 &a->finished, &a->lock);
 
   if (a->arr)
     vm_deallocate (mach_task_self (), (vm_address_t) a->arr,
@@ -1721,12 +1689,9 @@ S_proc_getloginid (struct proc *callerp,
 	    }
 	}
 
-      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
-	looked up before the lock was dropped for the relay, and the
-	exit path (complete_exit, also under global_lock) may have
-	removed and freed it meanwhile.  Re-find returns NULL for a
-	gone record; a recycled pid answers for its new holder,
-	which is the correct pid-keyed semantics. */
+      /* Fallback record revalidated under the re-acquired
+         global_lock (see the task2proc fallback: the exit
+         path may have freed it during the relay). */
       proc = pid_find (pid);
       if (!proc)
 	return ESRCH;
@@ -1784,12 +1749,9 @@ S_proc_getloginpids (struct proc *callerp,
 	vm_deallocate (mach_task_self (), (vm_address_t) relay_arr,
 		       relay_n * sizeof (pid_t));
 
-      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
-	looked up before the lock was dropped for the relay, and the
-	exit path (complete_exit, also under global_lock) may have
-	removed and freed it meanwhile.  Re-find returns NULL for a
-	gone record; a recycled pid answers for its new holder,
-	which is the correct pid-keyed semantics. */
+      /* Fallback record revalidated under the re-acquired
+         global_lock (see the task2proc fallback: the exit
+         path may have freed it during the relay). */
       l = pid_find (id);
     }
 
