@@ -513,8 +513,8 @@ S_proc_mark_exec (struct proc *p)
    Note that every process is always a member of some process group;
    this must be followed by setting P->p_pgrp and then calling
    join_pgrp. */
-void
-leave_pgrp (struct proc *p)
+static void
+leave_pgrp_internal (struct proc *p, int quiet)
 {
   struct pgrp *pg = p->p_pgrp;
 
@@ -530,13 +530,16 @@ leave_pgrp (struct proc *p)
 	   && !--pg->pg_orphcnt)
     {
       /* We were the last process keeping this from being
-	 an orphaned process group -- do the orphaning gook */
+	 an orphaned process group -- do the orphaning gook.
+	 In quiet mode (rollback of a just-created record) keep
+	 the newids notifications but suppress SIGHUP/SIGCONT:
+	 the departing record never really lived in the group.  */
       struct proc *ip;
       int dosignal = 0;
 
       for (ip = pg->pg_plist; ip; ip = ip->p_gnext)
 	{
-	  if (ip->p_stopped)
+	  if (!quiet && ip->p_stopped)
 	    dosignal = 1;
 	  if (ip->p_msgport != MACH_PORT_NULL)
 	    nowait_msg_proc_newids (ip->p_msgport, ip->p_task, ip->p_parent->p_pid,
@@ -549,6 +552,22 @@ leave_pgrp (struct proc *p)
 	    send_signal (ip->p_msgport, SIGCONT, 0, ip->p_task);
 	  }
     }
+}
+
+void
+leave_pgrp (struct proc *p)
+{
+  leave_pgrp_internal (p, 0);
+}
+
+/* As leave_pgrp(), but without SIGHUP/SIGCONT to stopped members
+   when the group becomes orphaned.  Used when rolling back a proc
+   record that was just created by new_proc() in the new-task relay
+   and never really lived in the group. */
+void
+leave_pgrp_quiet (struct proc *p)
+{
+  leave_pgrp_internal (p, 1);
 }
 
 /* Cause process P to join its process group. */

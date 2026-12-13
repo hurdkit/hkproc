@@ -149,9 +149,10 @@ S_proc_getmsgport (struct proc *callerp,
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
-      if (! err)
-        err = proc_getmsgport (p->p_task_namespace, pid_sub, msgport);
+      RELAY_RPC (p->p_task_namespace, err,
+		 (err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub),
+		  err = err ? err
+		    : proc_getmsgport (p->p_task_namespace, pid_sub, msgport)));
 
       pthread_mutex_lock (&global_lock);
 

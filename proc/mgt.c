@@ -34,6 +34,7 @@
 #include <sys/resource.h>
 #include <hurd/auth.h>
 #include <assert-backtrace.h>
+#include <error.h>
 #include <pids.h>
 
 #include "proc.h"
@@ -214,11 +215,27 @@ S_proc_child (struct proc *parentp,
   if (!parentp)
     return EOPNOTSUPP;
 
+  /* task_find rejects zombies; allow a pending dead child
+     through so its deferred alert reaches the true parent. */
   childp = task_find (childt);
   if (!childp)
-    return ESRCH;
+    {
+      childp = task_find_allow_zombie (childt);
+      if (!childp || !childp->p_alert_pending)
+	return ESRCH;
+    }
 
   if (childp->p_parentset)
+    return EBUSY;
+
+  /* Report EBUSY instead of aborting if already linked elsewhere:
+     a concurrent proc_child may already have linked this child
+     (direct callers in startup/libdiskfs/glibc fork race the
+     new-task relay), and proc is an essential server that must
+     not die on that race.  Checked before any mutation so the
+     child is left exactly as found.  Callers hold global_lock,
+     so parent cannot change between here and the relink below.  */
+  if (childp->p_parent != init_proc)
     return EBUSY;
 
   int allocate_exe = 0;
@@ -266,9 +283,9 @@ S_proc_child (struct proc *parentp,
   childp->p_id = parentp->p_id;
 
   /* Process hierarchy.  Remove from our current location
-     and place us under our new parent.  Sanity check to make sure
-     parent is currently init. */
-  assert_backtrace (childp->p_parent == init_proc);
+     and place us under our new parent.  (Parent==init_proc was
+     verified before any mutation above; see entry check.)  */
+
   if (childp->p_sib)
     childp->p_sib->p_prevsib = childp->p_prevsib;
   *childp->p_prevsib = childp->p_sib;
@@ -294,6 +311,9 @@ S_proc_child (struct proc *parentp,
 			    childp->p_parent->p_pid, childp->p_pgrp->pg_pgid,
 			    !childp->p_pgrp->pg_orphcnt);
   childp->p_parentset = 1;
+
+  /* Deliver any alert deferred while parked under init. */
+  alert_parent_if_pending (childp);
 
   /* If these are not set in the child, it was probably fork(2)ed.  If
      so, it inherits the values of its parent.  */
@@ -1136,8 +1156,32 @@ process_has_exited (struct proc *p)
       reparent_to->p_ochild = p->p_ochild;
       p->p_ochild->p_prevsib = &reparent_to->p_ochild;
 
+      /* Alert each dead child individually.  Stop at the
+	 splice point so REPARENT_TO's own children are not
+	 re-alerted.  Pending children come through
+	 alert_parent_if_pending, which follows the new
+	 p_parent and charges there for the first time.
+	 Already-alerted children were charged to P at death;
+	 alerting them again would charge nt_to a second
+	 time, so only wake REPARENT_TO for them. */
       if (isdead)
-	alert_parent (reparent_to);
+	{
+	  struct proc *cp;
+	  struct proc *end = tp->p_sib;
+
+	  for (cp = p->p_ochild; cp != end; cp = cp->p_sib)
+	    {
+	      if (!cp->p_dead)
+		continue;
+	      if (cp->p_alert_pending)
+		alert_parent_if_pending (cp);
+	      else if (reparent_to->p_waiting)
+		{
+		  pthread_cond_broadcast (&reparent_to->p_wakeup);
+		  reparent_to->p_waiting = 0;
+		}
+	    }
+	}
     }
 
   /* If an operation is in progress for this process, cause it
@@ -1384,6 +1428,119 @@ S_proc_get_code (struct proc *callerp,
   return 0;
 }
 
+/* Roll back a proc record created by new_proc() in
+   S_mach_notify_new_task when the namespace relay is dropped, so the
+   record, its pid/task hash entries, and its process-group membership
+   do not leak.  Unlike process_has_exited(), no SIGCHLD is sent: we
+   are undoing our own creation, not reporting a death.  The task port
+   itself is left alone; callers release the parameter rights.
+
+   Caller must hold global_lock (the MIG demuxer does): the p_dead
+   check below is therefore atomic w.r.t. process_has_exited(),
+   which also runs under global_lock via the dead-name demuxer.
+
+   The record may have been partially mutated by a failed
+   S_proc_child() (exe copied, ids/login swapped) or may already
+   have died via the dead-name notification complete_proc()
+   registered.  Handle both: if p_dead, the exit path owns teardown
+   and we must not touch the record again.  Otherwise release
+   whatever ids/login are currently installed (they may be the
+   parent's, installed by S_proc_child before it failed) and free
+   exe.  NAMESPACE_COPIED, if set, records that S_proc_child()
+   already took its +1 on the namespace port before failing, so
+   rollback drops exactly that one ref -- never the owner's.  */
+static void
+rollback_new_proc (struct proc *childp, int namespace_copied)
+{
+  if (childp->p_dead)
+    {
+      /* Deliver any deferred alert first, or the parking
+	 parent never learns of the death.  The exit path
+	 already tore the record down (or will, via the
+	 parent's wait); touching it further here would be a
+	 use-after-free / double-free. */
+      if (childp->p_alert_pending)
+	alert_parent_if_pending (childp);
+      return;
+    }
+
+  /* Release the ids/login currently installed.  complete_proc()
+     took refs on the null ids/login; a partially-successful
+     S_proc_child() may have swapped in the parent's instead, in
+     which case these are the refs it took.  Either way one rele
+     per installed pointer balances.  */
+  if (!--childp->p_login->l_refcnt)
+    free (childp->p_login);
+  childp->p_login = NULL;
+  ids_rele (childp->p_id);
+  childp->p_id = NULL;
+
+  free (childp->exe);
+  childp->exe = NULL;
+
+  if (namespace_copied && MACH_PORT_VALID (childp->p_task_namespace))
+    {
+      mach_port_deallocate (mach_task_self (), childp->p_task_namespace);
+      childp->p_task_namespace = MACH_PORT_NULL;
+    }
+
+  /* Drop only the +1 S_proc_child() took when it copied the
+     namespace (tracked by the caller), never the owner's ref:
+     deallocating unconditionally here broke namespace boot,
+     because the namespace owner is still live at this point.  */
+
+  remove_proc_from_hash (childp);
+
+  /* Remove us from our parent's list of children (init unless a
+     partially-successful S_proc_child() already moved us).  */
+  if (childp->p_sib)
+    childp->p_sib->p_prevsib = childp->p_prevsib;
+  *childp->p_prevsib = childp->p_sib;
+
+  /* Quiet: do not SIGHUP init's group for a record that never
+     really lived there. */
+  leave_pgrp_quiet (childp);
+
+  /* Destroy the port right rather than freeing here: other
+     threads may still hold payload refs (queued messages, RPC
+     args).  destroy_right defers the final deref until those
+     drain, and ports_port_deref drops our creation ref.  */
+  ports_destroy_right (childp);
+  ports_port_deref (childp);
+}
+
+/* Relay tolerance is scoped to a dead destination: the namespace
+   port is bogus (KERN_INVALID_RIGHT from the lookup, or
+   MACH_SEND_INVALID_DEST from the send).  Any other error is a
+   real bug and propagates.  Retries cover the transient case
+   where the namespace is being torn down and the lookup raced
+   it; after RELAY_MAX_ATTEMPTS we drop (log) rather than kill
+   an essential server. */
+#define RELAY_MAX_ATTEMPTS 3
+
+static int
+relay_dest_dead (error_t err)
+{
+  return err == KERN_INVALID_RIGHT || err == MACH_SEND_INVALID_DEST;
+}
+
+/* Rate-limited logging for dropped relays: under boot/teardown
+   churn the relay can fail repeatedly, and an unbounded error()
+   per failure spams the console.  One counter per failure kind;
+   log the first and every 1000th thereafter.  Caller holds
+   global_lock, so the increments need no atomics. */
+static unsigned long relay_drop_count_child;
+static unsigned long relay_drop_count_relay;
+static void
+log_relay_drop (error_t err, const char *what)
+{
+  unsigned long *count = (what[0] == 'p')
+    ? &relay_drop_count_child : &relay_drop_count_relay;
+  if (++*count == 1 || *count % 1000 == 0)
+    error (0, err, "proc: mach_notify_new_task: %s failed; dropping relay (count %lu)",
+	   what, *count);
+}
+
 /* Handle new task notifications from the kernel.  */
 kern_return_t
 S_mach_notify_new_task (struct port_info *notify,
@@ -1427,6 +1584,9 @@ S_mach_notify_new_task (struct port_info *notify,
 
   if (MACH_PORT_VALID (parentp->p_task_namespace))
     {
+      mach_port_t namespace_before = childp->p_task_namespace;
+      int attempt;
+
       /* Tasks in a task namespace are not expected to call
 	 proc_child, so we do it on their behalf.  */
       err = mach_port_mod_refs (mach_task_self (), task,
@@ -1435,18 +1595,91 @@ S_mach_notify_new_task (struct port_info *notify,
 	{
 	  if (needs_task_dealloc)
 	    {
-	      ports_port_deref (childp);
+	      rollback_new_proc (childp, 0);
 	      mach_port_deallocate (mach_task_self (), task);
 	    }
+	  else
+	    /* A pre-existing record still owns the parameter right
+	       passed in with this notification.  */
+	    mach_port_deallocate (mach_task_self (), task);
+	  mach_port_deallocate (mach_task_self (), parent);
 
+	  if (relay_dest_dead (err))
+	    {
+	      log_relay_drop (err, "proc_child");
+	      return 0;
+	    }
 	  return err;
 	}
 
+      /* Link the child up.  proc is an essential server: the
+	 assert_perror this replaces killed it (rebooting the
+	 guest) whenever this notification raced namespace
+	 teardown -- the kernel logs "looked up a bogus port" for
+	 the relay below in that case.  EBUSY means the child
+	 already linked itself up, which is success here.  A dead
+	 destination (bogus namespace port) is logged and dropped
+	 after bounded retries; any other failure propagates.
+	 S_proc_child consumes TASK only on its success tail, so
+	 the drop path releases it along with PARENT and rolls
+	 back any proc record we created.  */
       err = S_proc_child (parentp, task);
-      assert_perror_backtrace (err);
+      if (err && err != EBUSY)
+	{
+	  int namespace_copied =
+	    needs_task_dealloc
+	    && !MACH_PORT_VALID (namespace_before)
+	    && MACH_PORT_VALID (childp->p_task_namespace);
+	  if (needs_task_dealloc)
+	    rollback_new_proc (childp, namespace_copied);
+	  mach_port_deallocate (mach_task_self (), task);
+	  mach_port_deallocate (mach_task_self (), parent);
+	  if (relay_dest_dead (err))
+	    {
+	      log_relay_drop (err, "proc_child");
+	      return 0;
+	    }
+	  return err;
+	}
 
-      /* Relay the notification.  This consumes task and parent.  */
-      return mach_notify_new_task (childp->p_task_namespace, task, parent);
+      /* Relay the notification (consumes TASK and PARENT).
+	 Scoped tolerance: only a dead destination (bogus namespace
+	 port) is dropped, after bounded retries for the transient
+	 teardown race; other errors propagate instead of being
+	 silently swallowed.  Each attempt needs fresh +1 refs
+	 because a failed send consumes its MOVE_SEND rights.  */
+      for (attempt = 0; attempt < RELAY_MAX_ATTEMPTS; attempt++)
+	{
+	  if (attempt > 0)
+	    {
+	      err = mach_port_mod_refs (mach_task_self (), task,
+					MACH_PORT_RIGHT_SEND, +1);
+	      if (!err)
+		err = mach_port_mod_refs (mach_task_self (), parent,
+					  MACH_PORT_RIGHT_SEND, +1);
+	      if (err)
+		{
+		  mach_port_deallocate (mach_task_self (), task);
+		  mach_port_deallocate (mach_task_self (), parent);
+		  break;
+		}
+	    }
+	  err = mach_notify_new_task (childp->p_task_namespace, task, parent);
+	  if (!err)
+	    return 0;
+	  if (!relay_dest_dead (err))
+	    return err;
+	  /* Dead destination: retry with fresh refs (loop top),
+	     consuming this attempt's rights on failure.  On the
+	     final attempt the rights are already consumed by the
+	     failed send, so nothing remains to release. */
+	}
+      if (relay_dest_dead (err))
+	{
+	  log_relay_drop (err, "namespace relay");
+	  return 0;
+	}
+      return err;
     }
 
   mach_port_deallocate (mach_task_self (), task);

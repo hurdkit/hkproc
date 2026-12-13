@@ -30,6 +30,8 @@
 #include <error.h>
 #include <version.h>
 #include <pids.h>
+#include <time.h>
+#include <hurd/interrupt.h>
 
 #include "proc.h"
 #include "gnumach_U.h"
@@ -79,6 +81,306 @@ message_demuxer (mach_msg_header_t *inp,
 
 pthread_mutex_t global_lock = PTHREAD_MUTEX_INITIALIZER;
 int startup_fallback;
+
+/* Relay brackets: per-thread slots + one scan watchdog, ported
+   from overlayfs layer_hurd.c (proven live there).  Each demux
+   thread claims a TLS slot once and keeps it; slots are never
+   recycled, so claims track pool size.  The proc demux pool is
+   unbounded and non-shrinking (manage-multithread spawns on
+   demand, threads never exit), hence 4096 slots (~256B each,
+   ~1MB BSS): sized unreachable by plausible concurrent relays,
+   not by pool reasoning.  Exhaustion (and depth overflow past
+   RELAY_MAX_DEPTH) runs the bracket unbounded: degradation to
+   the pre-watchdog status quo, never below it.  Abandoned
+   translate workers claim slots permanently but are capped at
+   TRANSLATE_MAX_WORKERS (8) in mgt.c, far below the table.
+
+   Counters are plain fields under relay_slots_lock (proc has no
+   atomics precedent; both are only touched with the lock held).
+   The watchdog-started flag is the one exception: tested on
+   every relay_begin before the lock, so plain __atomic builtins
+   (already used by libports pool code), declared int here.
+   __thread (not _Thread_local) is the gnu99-native TLS spelling
+   for this -std=gnu99 build; overlayfs uses _Thread_local under
+   gnu11.  Spawn failure of the watchdog retries on every
+   relay_begin until success (rate-limited log): first brackets
+   can occur mid-boot-storm under EAGAIN pressure, where the
+   overlayfs permanent-disarm posture (startup-time spawn) would
+   silently revert proc to unbounded for its lifetime. */
+#define RELAY_NSLOTS 4096
+#define RELAY_MAX_DEPTH 8
+
+struct relay_slot
+{
+  mach_port_t ports[RELAY_MAX_DEPTH];
+  uint64_t deadlines[RELAY_MAX_DEPTH];	/* CLOCK_MONOTONIC ms */
+  bool signalled[RELAY_MAX_DEPTH];
+  uint64_t seq[RELAY_MAX_DEPTH];	/* per-bracket generation */
+  unsigned depth;
+  unsigned overflow;		/* begins past RELAY_MAX_DEPTH */
+};
+
+struct relay_signal_arg
+{
+  mach_port_t port;
+  unsigned slot;
+  unsigned lvl;
+  uint64_t seq;
+};
+
+static struct relay_slot relay_slots[RELAY_NSLOTS];
+static pthread_mutex_t relay_slots_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread struct relay_slot *relay_my_slot;
+static unsigned long relay_next_slot;
+static unsigned long relay_next_seq;
+static int relay_watchdog_started;
+static unsigned long relay_watchdog_failures;
+
+static uint64_t
+relay_now_ms (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+}
+
+static void *
+relay_signaller (void *arg)
+{
+  struct relay_signal_arg *a = arg;
+  mach_port_t port = a->port;
+  free (a);
+  /* The timeout arg is unused by libports servers (all current
+     RPCs on the object are cancelled); pass 0, as overlayfs does.
+     The signaller holds its own send right (taken at collect,
+     dropped here), so the name stays valid however the caller's
+     namespace object fares.  Known limit (measured in overlayfs):
+     a server whose demuxer thread is itself blocked in the wedged
+     handler may not process the interrupt either; the bound is
+     best-effort, guaranteed bounds need caller-side abandonment
+     (namespace_translate_pids). */
+  interrupt_operation (port, 0);
+  mach_port_deallocate (mach_task_self (), port);
+  return NULL;
+}
+
+static void *
+relay_watchdog_thread (void *arg)
+{
+  (void) arg;
+  /* Jobs are watchdog-thread scratch only; keep the 4096-entry
+     array off the (small, default-stack) thread stack.  BSS,
+     sized to the slot table: one job max per slot per tick by
+     construction (only the top level is collected), so njobs
+     cannot overflow it.  Mirrors layer_hurd.c:285. */
+  static struct relay_signal_arg jobs[RELAY_NSLOTS];
+  for (;;)
+    {
+      struct timespec pause = { 0, 50 * 1000 * 1000 }; /* 50 ms */
+      unsigned njobs = 0;
+      uint64_t now;
+      unsigned i;
+
+      nanosleep (&pause, NULL);
+      now = relay_now_ms ();
+      /* Collect under the lock (no allocation, no thread
+	 creation, no RPC): spawn outside it below.  Only the TOP
+	 level of each slot is checked per tick.  That is adequate
+	 because no current BODY nests brackets; a wedged outer
+	 bracket with a live inner one delays the outer interrupt
+	 until the inner closes. */
+      pthread_mutex_lock (&relay_slots_lock);
+      for (i = 0; i < RELAY_NSLOTS; i++)
+	{
+	  struct relay_slot *s = &relay_slots[i];
+	  if (s->depth > 0)
+	    {
+	      unsigned lvl = s->depth - 1;
+	      if (s->deadlines[lvl] && !s->signalled[lvl]
+		  && now >= s->deadlines[lvl]
+		  && MACH_PORT_VALID (s->ports[lvl]))
+		{
+		  /* Mark before spawning: exactly one interrupt
+		     per bracket, however long the call then takes
+		     to return to relay_end.  Blind timed retries
+		     (the old 5/+10/+20s loop) are gone: each retry
+		     cancelled ALL in-flight RPCs on the port object,
+		     including healthy siblings queued behind the
+		     wedged one. */
+		  s->signalled[lvl] = true;
+		  jobs[njobs].port = s->ports[lvl];
+		  jobs[njobs].slot = i;
+		  jobs[njobs].lvl = lvl;
+		  jobs[njobs].seq = s->seq[lvl];
+		  njobs++;
+		  /* Hold a send right for the signaller thread. */
+		  mach_port_mod_refs (mach_task_self (),
+				      jobs[njobs - 1].port,
+				      MACH_PORT_RIGHT_SEND, +1);
+		}
+	    }
+	}
+      pthread_mutex_unlock (&relay_slots_lock);
+
+      for (i = 0; i < njobs; i++)
+	{
+	  struct relay_signal_arg *a = malloc (sizeof *a);
+	  pthread_t th;
+	  bool spawned = false, live;
+	  struct relay_slot *s;
+
+	  /* The bracket may have closed while previous jobs were
+	     spawned.  Recheck under the lock: only interrupt the
+	     exact bracket collected (slot, level, port and
+	     generation all match, still marked signalled).  The
+	     generation check matters: a level closed and reused by
+	     a fresh bracket at the same depth with the same port,
+	     itself since marked signalled, would otherwise pass a
+	     port+flag recheck and take the stale job's interrupt
+	     (or lose its own to the stale job's un-mark). */
+	  pthread_mutex_lock (&relay_slots_lock);
+	  s = &relay_slots[jobs[i].slot];
+	  live = s->depth > jobs[i].lvl
+	    && s->ports[jobs[i].lvl] == jobs[i].port
+	    && s->seq[jobs[i].lvl] == jobs[i].seq
+	    && s->signalled[jobs[i].lvl];
+	  pthread_mutex_unlock (&relay_slots_lock);
+	  if (!live)
+	    {
+	      free (a);
+	      mach_port_deallocate (mach_task_self (), jobs[i].port);
+	      continue;
+	    }
+	  if (a)
+	    {
+	      *a = jobs[i];
+	      spawned = pthread_create (&th, NULL, relay_signaller, a) == 0;
+	    }
+	  if (spawned)
+	    pthread_detach (th);
+	  else
+	    {
+	      /* Spawn failed: un-mark the exact generation so the
+		 next tick retries instead of losing this bracket's
+		 one interrupt. */
+	      free (a);
+	      mach_port_deallocate (mach_task_self (), jobs[i].port);
+	      pthread_mutex_lock (&relay_slots_lock);
+	      s = &relay_slots[jobs[i].slot];
+	      if (s->depth > jobs[i].lvl
+		  && s->ports[jobs[i].lvl] == jobs[i].port
+		  && s->seq[jobs[i].lvl] == jobs[i].seq)
+		s->signalled[jobs[i].lvl] = false;
+	      pthread_mutex_unlock (&relay_slots_lock);
+	    }
+	}
+    }
+  return NULL;
+}
+
+bool
+relay_begin (mach_port_t port)
+{
+  struct relay_slot *s = relay_my_slot;
+  bool pushed = false;
+
+  /* Lazy watchdog start, retried until it spawns (see header
+     comment).  Fast path is one atomic load; spawn happens
+     outside relay_slots_lock with the started flag as claim. */
+  if (!__atomic_load_n (&relay_watchdog_started, __ATOMIC_RELAXED))
+    {
+      if (__atomic_exchange_n (&relay_watchdog_started, 1,
+			       __ATOMIC_RELAXED) == 0)
+	{
+	  pthread_t th;
+	  if (pthread_create (&th, NULL, relay_watchdog_thread, NULL) == 0)
+	    pthread_detach (th);
+	  else
+	    {
+	      unsigned long n =
+		__atomic_add_fetch (&relay_watchdog_failures, 1,
+				    __ATOMIC_RELAXED);
+	      if (n == 1 || n % 100 == 0)
+		error (0, 0, "proc: relay watchdog spawn failed (%lu);"
+		       " relays unbounded until retry succeeds", n);
+	      __atomic_store_n (&relay_watchdog_started, 0,
+				__ATOMIC_RELAXED);
+	    }
+	}
+    }
+
+  if (!s)
+    {
+      unsigned idx;
+      pthread_mutex_lock (&relay_slots_lock);
+      idx = relay_next_slot++;
+      pthread_mutex_unlock (&relay_slots_lock);
+      if (idx >= RELAY_NSLOTS)
+	return false;	/* exhausted: bracket runs unbounded */
+      s = &relay_slots[idx];
+      relay_my_slot = s;
+    }
+
+  pthread_mutex_lock (&relay_slots_lock);
+  if (s->depth < RELAY_MAX_DEPTH)
+    {
+      s->ports[s->depth] = port;
+      s->deadlines[s->depth] =
+	relay_now_ms () + (uint64_t) RELAY_TIMEOUT_SECS * 1000;
+      s->signalled[s->depth] = false;
+      /* Fresh generation per bracket (ABA guard, see watchdog). */
+      s->seq[s->depth] = ++relay_next_seq;
+      s->depth++;
+      /* Hold a send right for the bracket's lifetime: the
+	 watchdog interrupts s->ports[depth] by name, and a name
+	 whose object was dropped mid-call could already name a
+	 different port.  Every caller holds its own right across
+	 the call, so taking ours cannot race a recycle. */
+      mach_port_mod_refs (mach_task_self (), port,
+			  MACH_PORT_RIGHT_SEND, +1);
+      pushed = true;
+    }
+  else
+    s->overflow++;
+  pthread_mutex_unlock (&relay_slots_lock);
+  return pushed;
+}
+
+error_t
+relay_end (bool pushed, error_t err)
+{
+  struct relay_slot *s;
+  bool timed_out = false;
+  mach_port_t done_port = MACH_PORT_NULL;
+
+  /* PUSHED (from relay_begin's return) is the sole pop authority.
+     When false nothing was taken: no pop, no right drop, error
+     passes through unchanged (no ETIMEDOUT remap). */
+  if (!pushed)
+    return err;
+  s = relay_my_slot;
+  if (!s)
+    return err;	/* pushed implies a slot was claimed; defensive */
+
+  pthread_mutex_lock (&relay_slots_lock);
+  if (s->depth > 0)
+    {
+      unsigned lvl = s->depth - 1;
+      /* Attribution reads signalled, not the clock: an EINTR
+	 after the deadline not caused by our interrupt is the
+	 client's, not a timeout. */
+      timed_out = err == EINTR && s->signalled[lvl];
+      done_port = s->ports[lvl];
+      s->ports[lvl] = MACH_PORT_NULL;
+      s->deadlines[lvl] = 0;
+      s->signalled[lvl] = false;
+      s->depth--;
+    }
+  pthread_mutex_unlock (&relay_slots_lock);
+  if (MACH_PORT_VALID (done_port))
+    mach_port_deallocate (mach_task_self (), done_port);
+  return timed_out ? ETIMEDOUT : err;
+}
 
 error_t
 increase_priority (void)

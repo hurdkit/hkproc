@@ -140,7 +140,8 @@ S_proc_task2proc (struct proc *callerp,
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2proc (p->p_task_namespace, t, outproc);
+      RELAY_RPC (p->p_task_namespace, err,
+		 err = proc_task2proc (p->p_task_namespace, t, outproc));
 
       pthread_mutex_lock (&global_lock);
 
@@ -204,7 +205,8 @@ S_proc_pid2proc (struct proc *callerp,
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2proc (p->p_task_namespace, p->p_task, outproc);
+      RELAY_RPC (p->p_task_namespace, err,
+		 err = proc_task2proc (p->p_task_namespace, p->p_task, outproc));
 
       pthread_mutex_lock (&global_lock);
 
@@ -420,9 +422,10 @@ S_proc_getprocargs (struct proc *callerp,
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
-      if (! err)
-	err = proc_getprocargs (p->p_task_namespace, pid_sub, buf, buflen);
+      RELAY_RPC (p->p_task_namespace, err,
+		 (err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub),
+		  err = err ? err
+		    : proc_getprocargs (p->p_task_namespace, pid_sub, buf, buflen)));
 
       pthread_mutex_lock (&global_lock);
 
@@ -458,9 +461,10 @@ S_proc_getprocenv (struct proc *callerp,
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
-      if (! err)
-	err = proc_getprocenv (p->p_task_namespace, pid_sub, buf, buflen);
+      RELAY_RPC (p->p_task_namespace, err,
+		 (err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub),
+		  err = err ? err
+		    : proc_getprocenv (p->p_task_namespace, pid_sub, buf, buflen)));
 
       pthread_mutex_lock (&global_lock);
 
@@ -516,28 +520,35 @@ S_proc_getprocinfo (struct proc *callerp,
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
-      if (! err)
-	err = proc_getprocinfo (p->p_task_namespace, pid_sub, flags,
-				piarray, piarraylen, waits, waits_len);
+      {
+	task_t t_ppid = MACH_PORT_NULL;
+	task_t t_pgrp = MACH_PORT_NULL;
+	task_t t_session = MACH_PORT_NULL;
+	task_t t_logincollection = MACH_PORT_NULL;
+
+	/* The pid2task fixups stay inside the bracket: each is a
+	   relay RPC to the same namespace and could wedge the same
+	   way.  Their results are consumed below under global_lock. */
+	RELAY_RPC (p->p_task_namespace, err,
+		   (err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub),
+		    err = err ? err
+		      : proc_getprocinfo (p->p_task_namespace, pid_sub, flags,
+					  piarray, piarraylen, waits, waits_len),
+		    ! err && *piarray && *piarraylen * sizeof (int) >= sizeof *pi
+		      ? (pi = (struct procinfo *) *piarray,
+			 pi->ppid != pid_sub
+			   ? proc_pid2task (p->p_task_namespace, pi->ppid, &t_ppid)
+			   : 0,
+			 proc_pid2task (p->p_task_namespace, pi->pgrp, &t_pgrp),
+			 proc_pid2task (p->p_task_namespace, pi->session, &t_session),
+			 proc_pid2task (p->p_task_namespace, pi->logincollection,
+					&t_logincollection))
+		      : 0));
 
       if (! err && *piarray && *piarraylen * sizeof (int) >= sizeof *pi)
 	{
 	  /* Fixup the PIDs to refer to this Hurd's processes.  */
-	  task_t t_ppid = MACH_PORT_NULL;
-	  task_t t_pgrp = MACH_PORT_NULL;
-	  task_t t_session = MACH_PORT_NULL;
-	  task_t t_logincollection = MACH_PORT_NULL;
-
 	  pi = (struct procinfo *) *piarray;
-
-	  /* We handle errors by checking each returned task.  */
-	  if (pi->ppid != pid_sub)
-	    proc_pid2task (p->p_task_namespace, pi->ppid, &t_ppid);
-	  proc_pid2task (p->p_task_namespace, pi->pgrp, &t_pgrp);
-	  proc_pid2task (p->p_task_namespace, pi->session, &t_session);
-	  proc_pid2task (p->p_task_namespace, pi->logincollection,
-			 &t_logincollection);
 
 	  /* Reacquire the global lock for the hash table lookups.  */
 	  pthread_mutex_lock (&global_lock);
@@ -577,6 +588,33 @@ S_proc_getprocinfo (struct proc *callerp,
 
 	  return 0;
 	}
+
+      /* Relay failed or returned short info: drop any task rights
+	 the fixups fetched, or they leak on every failed relay. */
+      if (MACH_PORT_VALID (t_ppid))
+	mach_port_deallocate (mach_task_self (), t_ppid);
+      if (MACH_PORT_VALID (t_pgrp))
+	mach_port_deallocate (mach_task_self (), t_pgrp);
+      if (MACH_PORT_VALID (t_session))
+	mach_port_deallocate (mach_task_self (), t_session);
+      if (MACH_PORT_VALID (t_logincollection))
+	mach_port_deallocate (mach_task_self (), t_logincollection);
+      /* A successful getprocinfo that returned unusable info leaves
+	 an allocated piarray and waits buffers the fallback path must
+	 not inherit: the local path below reuses them. */
+      if (! err && *piarray)
+	{
+	  munmap ((void *) *piarray, *piarraylen * sizeof (int));
+	  *piarray = NULL;
+	  *piarraylen = 0;
+	}
+      if (! err && *waits && *waits_len)
+	{
+	  munmap ((void *) *waits, *waits_len);
+	  *waits = NULL;
+	  *waits_len = 0;
+	}
+      }
 
       pthread_mutex_lock (&global_lock);
       err = 0;
@@ -857,9 +895,10 @@ S_proc_getloginid (struct proc *callerp,
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub);
-      if (! err)
-	err = proc_getloginid (p->p_task_namespace, pid_sub, leader);
+      RELAY_RPC (p->p_task_namespace, err,
+		 (err = proc_task2pid (p->p_task_namespace, p->p_task, &pid_sub),
+		  err = err ? err
+		    : proc_getloginid (p->p_task_namespace, pid_sub, leader)));
       if (! err)
 	/* Acquires global_lock.  */
 	err = namespace_translate_pids (p->p_task_namespace, leader, 1);
@@ -907,9 +946,10 @@ S_proc_getloginpids (struct proc *callerp,
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
-      err = proc_task2pid (l->p_task_namespace, l->p_task, &pid_sub);
-      if (! err)
-	err = proc_getloginpids (l->p_task_namespace, pid_sub, pids, npids);
+      RELAY_RPC (l->p_task_namespace, err,
+		 (err = proc_task2pid (l->p_task_namespace, l->p_task, &pid_sub),
+		  err = err ? err
+		    : proc_getloginpids (l->p_task_namespace, pid_sub, pids, npids)));
       if (! err)
 	/* Acquires global_lock.  */
 	err = namespace_translate_pids (l->p_task_namespace, *pids, *npids);
