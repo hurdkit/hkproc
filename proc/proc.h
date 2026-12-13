@@ -220,46 +220,12 @@ void boot_setsid (struct proc *);
 #define RELAY_TIMEOUT_SECS 5
 
 /* Run BODY against NAMESPACE with a watchdog bracket.  BODY must
-   be a comma expression whose last term assigns ERRSYM, and must
-   guard each dependent RPC on the previous one's error (a failed
-   task2pid must not become a getprocargs on an uninitialized pid).
-   All sites test !err and fall back on any error, so relay_end's
-   EINTR->ETIMEDOUT remap (only when this bracket was signalled)
-   is drop-in.
-
-   Brackets are per-thread (TLS slots, see relay_begin in main.c),
-   not global: concurrent relays on different threads are fully
-   independent, so no bracket lock is held across BODY and a
-   wedged relay blocks only its own thread.  This replaces the
-   earlier single-slot + bracket-mutex design, whose lock coupled
-   every relay to the slowest wedged one (a translate worker's
-   bracket holds no global_lock, so global_lock could not
-   serialize).  Nesting to depth RELAY_MAX_DEPTH is safe; brackets
-   past it (and threads that cannot claim a slot) run unbounded,
-   matching the pre-watchdog status quo.
-
-   One scan watchdog thread (started lazily on first bracket,
-   retried on every begin until it spawns) marks overdue brackets
-   signalled and spawns one signaller thread per timed-out
-   bracket to send interrupt_operation.  Exactly one interrupt
-   per bracket: recheck-under-lock with a per-bracket generation
-   (seq) makes a stale job unable to hit a younger bracket reusing
-   the slot/level/port, deleting the stray-interrupt class.
-   Spawn failure of a signaller un-marks the exact generation for
-   next-tick retry.
-
-   Interrupt is best-effort: a server whose demuxer thread is
-   itself blocked in the wedged handler may not process it, and
-   the call then still waits (callers that must bound that case
-   abandon their waits separately, see namespace_translate_pids).
-   NAMESPACE is held by the caller's own +1 across the bracket;
-   relay_begin additionally retains its own +1 for the bracket
-   lifetime (dropped in relay_end) so the watchdog can interrupt
-   by name safely after the caller's object is dropped.
-   relay_slots_lock is a leaf: brief, never across RPCs, never
-   nested with global_lock (callers drop global_lock across BODY
-   as before).  The deadline covers the whole BODY (multi-RPC
-   chains); sequential brackets at one site are additive. */
+   be a comma expression whose last term assigns ERRSYM, guarding
+   each dependent RPC on the previous error.  Brackets are
+   per-thread (see main.c); past RELAY_MAX_DEPTH (or with no slot)
+   they run unbounded.  The watchdog interrupts each bracket once;
+   that is best-effort, so callers needing a guarantee abandon
+   separately (namespace_translate_pids). */
 #define RELAY_RPC(NAMESPACE, ERRSYM, BODY)				\
   do {									\
     bool relay_pushed = relay_begin (NAMESPACE);			\
@@ -295,18 +261,13 @@ extern pthread_mutex_t translate_workers_lock;
 extern int translate_workers_live;
 #define ABANDON_MAX_WORKERS 8
 
-/* Shared abandon-wait tail for every relay_* helper: with A_LOCK
-   held, wait until *DONE or DEADLINE (RELAY_TIMEOUT_SECS+1 past
-   spawn, set by the caller).  EINTR (e.g. hurd_thread_cancel of
-   the waiter) retries the timed wait: the absolute deadline is
-   unchanged, so only a real timeout abandons, never a bare wakeup
-   with the worker mid-RPC (copying then would read worker buffers
-   under the writer).  On timeout, drop *REFS and broadcast so the
-   worker owns cleanup once its RPC returns; caller unlocks and
-   re-locks global_lock.  Returns false on timeout (abandoned),
-   true when done.  A_LOCK stays held on true so the caller can
-   copy under it; on false it is still held for the broadcast and
-   the caller unlocks. */
+/* Shared abandon-wait tail for every relay_* helper: with LOCK
+   held, wait until *DONE or DEADLINE.  EINTR retries against the
+   same absolute deadline, so only a real timeout abandons (never
+   a bare wakeup with the worker mid-RPC).  On timeout, drop *REFS
+   and broadcast so the worker owns cleanup on return.  Returns
+   true with LOCK held when done (caller copies under it), false
+   on abandon. */
 static inline bool
 abandon_wait (int *done, int *refs, pthread_cond_t *finished,
 	      pthread_mutex_t *lock, const struct timespec *deadline)
@@ -341,14 +302,10 @@ abandon_worker_finish (int *done, int *refs, pthread_cond_t *finished,
   pthread_mutex_unlock (lock);
 }
 
-/* Take the worker's own +1 on PORT for an abandon arg, or return
-   MACH_PORT_NULL on failure.  Failure means the name is already
-   dead in our table (the owning proc's exit path dropped the last
-   ref while global_lock was dropped for the relay): storing the
-   dead name would let the worker RPC to a recycled port name, and
-   the cleanup deallocate would log bogus-port noise.  Recording
-   NULL instead makes the worker fail fast on a null destination
-   and the cleanup deallocate a harmless null. */
+/* Take the worker's own +1 on PORT, or return MACH_PORT_NULL.
+   Failure means the name is already dead here (exit path dropped
+   the last ref during the relay); storing it would let the worker
+   RPC to a recycled name.  NULL fails fast and deallocates safe. */
 static inline mach_port_t
 abandon_take_ref (mach_port_t port)
 {

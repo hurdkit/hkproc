@@ -117,15 +117,10 @@ S_proc_task2pid (struct proc *callerp,
   return 0;
 }
 
-/* Abandon worker for the task2proc relays (S_proc_task2proc and
-   S_proc_pid2proc share this shape: one proc_task2proc RPC, one
-   MOVE_SEND outproc).  Same protocol as getmsgport_worker
-   (msg.c): heap arg owns its +1s on namespace and task, waiter
-   copies or abandons under the shared ABANDON_MAX_WORKERS cap,
-   inline fallback at cap.  The task right here is the worker's
-   own +1 only: callers keep their existing ownership of the
-   passed task port (site 1 deallocates it on every path; site 2
-   passes p->p_task which the proc struct owns). */
+/* Abandon worker for the task2proc/pid2proc relays: one
+   proc_task2proc RPC, one MOVE_SEND outproc.  Heap arg owns its
+   +1s; waiter copies or abandons (see msg.c workers).  The task
+   +1 here is ours only: callers keep their own ownership. */
 struct task2proc_arg
 {
   mach_port_t namespace;
@@ -781,14 +776,10 @@ S_proc_getprocenv (struct proc *callerp,
 #define PI_FETCH_THREAD_DETAILS  \
   (PI_FETCH_THREAD_SCHED | PI_FETCH_THREAD_BASIC | PI_FETCH_THREAD_WAITS)
 
-/* Abandon worker for the getprocinfo relay (last Phase 3 site:
-   it nests pid2task fixups inside the bracket and carries two
-   out buffers).  Same protocol as strarray_worker: the worker
-   owns scratch piarray/waits (NULL/0 start) and the four fixup
-   task rights; the waiter either adopts them (zeroing its
-   pointers) and runs the existing task_find fixups under
-   global_lock, or abandons and the worker deallocates all.
-   flags is by-value in/out through the worker's own copy. */
+/* Abandon worker for the getprocinfo relay: pid2task fixups stay
+   inside the bracket.  Worker owns scratch buffers (NULL/0 start)
+   and the four fixup rights; waiter adopts them (zeroing its
+   pointers) or abandons for worker cleanup. */
 struct procinfo_arg
 {
   mach_port_t namespace;

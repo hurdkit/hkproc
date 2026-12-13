@@ -1011,23 +1011,11 @@ namespace_is_subprocess (struct proc *p)
 
    Conditions: global_lock is unlocked before calling, and is locked
    afterwards.  */
-/* Worker for namespace_translate_pids: runs the pid2task batch on a
-   detached thread so the caller can bound its wait.  All buffers the
-   loop touches live in this heap arg (the caller's pids array may be
-   a stack variable that dies when the caller times out), and the arg
-   holds its own +1 on the namespace port for the same reason.  The
-   lifetime protocol mirrors relay_send_bounded: the waiter holds
-   refs=1 until it either copies the results (done) or abandons
-   (refs=0); the worker frees the arg only after refs reaches 0.
-
-   Abandoned workers stay blocked in their RPC until the inner proc
-   replies or dies, so outstanding workers are capped: past the cap
-   the caller runs the batch inline (interrupt-bounded only, the
-   pre-abandon behavior) instead of leaking another thread+arg+right
-   per call against a permanently wedged namespace. */
-/* Cap is ABANDON_MAX_WORKERS (proc.h): one cap shared by all
-   abandon sites, so translate workers + relay abandon workers
-   together cannot exceed it. */
+/* Worker for namespace_translate_pids: pid2task batch on a
+   detached thread.  All buffers live in the heap arg (caller's
+   pids may be a dying stack variable at abandon) with its own
+   +1 on the namespace.  Past the shared ABANDON_MAX_WORKERS cap
+   the caller runs inline instead of leaking another thread. */
 pthread_mutex_t translate_workers_lock = PTHREAD_MUTEX_INITIALIZER;
 int translate_workers_live;
 
@@ -1449,21 +1437,11 @@ add_tasks (task_t task)
 
   if (!foundp && task)
     {
-      /* The scan missed the very task we were asked for.  A
-	 just-created task may not appear in any processor set's
-	 task list yet (observed in nested subhurd kernels, where
-	 pset registration lags task_create), so the enumeration
-	 misses it and proc_task2proc fails ESRCH, killing a forking
-	 process in glibc _Fork (measured live: lk3 sshd's first
-	 fork, issued immediately after exec, dies this way while
-	 shell forks later in the same namespace succeed, once the
-	 task has aged into the list).  The caller handed us a
-	 valid task port, which is all entry creation needs:
-	 create the entry directly from it instead of reporting
-	 ESRCH for a task that demonstrably exists.  The extra send
-	 right keeps the name (and the entry's hash key) stable for
-	 the entry's lifetime; complete_proc's death notification
-	 watches the same port. */
+      /* A just-created task may not appear in any pset list yet
+	 (nested kernels lag task_create), so enumeration misses it
+	 and task2proc fails ESRCH for a task demonstrably alive.
+	 The caller's valid task port is all entry creation needs;
+	 the +1 in new_proc keeps the hash key stable. */
       foundp = new_proc (task);
       if (foundp)
 	mach_port_mod_refs (mach_task_self (), task,
@@ -1610,27 +1588,14 @@ S_proc_get_code (struct proc *callerp,
   return 0;
 }
 
-/* Roll back a proc record created by new_proc() in
-   S_mach_notify_new_task when the namespace relay is dropped, so the
-   record, its pid/task hash entries, and its process-group membership
-   do not leak.  Unlike process_has_exited(), no SIGCHLD is sent: we
-   are undoing our own creation, not reporting a death.  The task port
-   itself is left alone; callers release the parameter rights.
-
-   Caller must hold global_lock (the MIG demuxer does): the p_dead
-   check below is therefore atomic w.r.t. process_has_exited(),
-   which also runs under global_lock via the dead-name demuxer.
-
-   The record may have been partially mutated by a failed
-   S_proc_child() (exe copied, ids/login swapped) or may already
-   have died via the dead-name notification complete_proc()
-   registered.  Handle both: if p_dead, the exit path owns teardown
-   and we must not touch the record again.  Otherwise release
-   whatever ids/login are currently installed (they may be the
-   parent's, installed by S_proc_child before it failed) and free
-   exe.  NAMESPACE_COPIED, if set, records that S_proc_child()
-   already took its +1 on the namespace port before failing, so
-   rollback drops exactly that one ref -- never the owner's.  */
+/* Undo a new_proc() record when the namespace relay is dropped,
+   so hash entries and pgrp membership do not leak (no SIGCHLD:
+   this never lived).  Caller holds global_lock, so the p_dead
+   check is atomic w.r.t. the exit path; if p_dead the exit path
+   owns teardown and the record must not be touched again.
+   Otherwise release whatever ids/login are installed (possibly
+   the parent's, from a failed S_proc_child).  NAMESPACE_COPIED
+   drops exactly S_proc_child's +1, never the owner's. */
 static void
 rollback_new_proc (struct proc *childp, int namespace_copied)
 {
@@ -1801,30 +1766,20 @@ relay_send_bounded (mach_port_t namespace, mach_port_t task, mach_port_t parent)
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += RELAY_TIMEOUT_SECS;
 
-  /* One-way message: there is no reply to interrupt, so the bound
-     is purely "stop waiting for the send to complete".  On
-     timeout the detached thread keeps sending with its abandoned
-     rights and the notification still lands (late linkage is
-     tolerated: proc_child reports EBUSY for an already-linked
-     child), so timeout returns success, matching the
-     pre-watchdog unbounded send.  Returning an error here would
-     retry and then DROP the notification after RELAY_MAX_ATTEMPTS,
-     leaving the child parked under init and wedging whatever
-     waits on its linkage (measured live: boot storms fill the
-     namespace port queue behind the single-threaded boot
-     forwarder, every send times out, and nested boots hang in
-     their first settrans). */
+  /* One-way message: bound only the send wait.  On timeout the
+     detached thread keeps sending with its abandoned rights and
+     the notification still lands (late linkage is tolerated:
+     proc_child reports EBUSY), so timeout returns success.
+     Returning an error would retry, then DROP the notification,
+     leaving the child parked under init (measured: boot storms
+     fill the forwarder queue and every send times out). */
   pthread_mutex_lock (&a->lock);
   err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
   if (! a->done && (err == ETIMEDOUT || err == EINTR))
     {
-      /* Abandon the wait: drop our ref and wake the sender so it
-	 can destroy/free the arg itself once its send completes.
-	 EINTR (this thread was cancelled) takes the same path: the
-	 abandoned send still delivers the notification.  Unlike
-	 the abandon helpers above, EINTR here must abandon (the
-	 waiter thread itself was cancelled), not loop-retry: this
-	 is a single timedwait, not a loop. */
+      /* Abandon: sender owns the arg once its send completes.
+	 EINTR abandons too (waiter was cancelled), unlike
+	 abandon_wait's retry loop; the send still delivers. */
       a->refs = 0;
       pthread_cond_broadcast (&a->finished);
       pthread_mutex_unlock (&a->lock);
@@ -1925,17 +1880,11 @@ S_mach_notify_new_task (struct port_info *notify,
 	  return err;
 	}
 
-      /* Link the child up.  proc is an essential server: the
-	 assert_perror this replaces killed it (rebooting the
-	 guest) whenever this notification raced namespace
-	 teardown -- the kernel logs "looked up a bogus port" for
-	 the relay below in that case.  EBUSY means the child
-	 already linked itself up, which is success here.  A dead
-	 destination (bogus namespace port) is logged and dropped
-	 after bounded retries; any other failure propagates.
-	 S_proc_child consumes TASK only on its success tail, so
-	 the drop path releases it along with PARENT and rolls
-	 back any proc record we created.  */
+      /* Link the child up (EBUSY = already linked, success).
+	 Essential server: failures must not kill proc.  Dead
+	 destinations drop after bounded retries, others propagate.
+	 S_proc_child consumes TASK only on success, so error paths
+	 release it and roll back our record.  */
       err = S_proc_child (parentp, task);
       if (err && err != EBUSY)
 	{

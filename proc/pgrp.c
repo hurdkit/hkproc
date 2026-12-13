@@ -325,16 +325,10 @@ S_proc_getsid (struct proc *callerp,
   return 0;
 }
 
-/* Abandon worker for the pid-array relays (getsessionpids,
-   getsessionpgids, getpgrppids share this shape; WHICH selects
-   the RPC).  Same protocol as getmsgport_worker (msg.c), with
-   one buffer rule: the worker starts from arr=NULL/n=0 so the
-   stub allocates a fresh buffer it owns outright.  The caller's
-   MIG receive buffer is never touched by the worker (after an
-   abandon the caller returns and that buffer's lifetime ends).
-   On success the waiter adopts arr/n (zeroing the worker's
-   pointers); on error/abandon the worker deallocates.  The
-   translate leg after the relay is already abandon-bounded. */
+/* Abandon worker for the pid-array relays (WHICH selects the
+   RPC).  Worker starts arr=NULL/n=0 (its own fresh buffer; the
+   caller's MIG buffer is never touched, so it stays valid for
+   the fallback after an abandon).  Waiter adopts or abandons. */
 enum pidarray_which { PA_SESSIONPIDS, PA_SESSIONPGIDS, PA_PGRPPIDS };
 
 struct pidarray_arg

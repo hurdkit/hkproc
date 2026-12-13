@@ -133,15 +133,10 @@ check_msgport_death (struct proc *p)
   return 0;
 }
 
-/* Abandon worker for the getmsgport cross-namespace relay:
-   runs task2pid -> getmsgport on a detached thread so the caller
-   can bound its wait.  Mirrors translate_worker (mgt.c): heap arg
-   owns its +1s on namespace and task (caller's rights may die at
-   abandon; the task right must survive until task2pid consumes
-   or the worker drops it), waiter holds refs=1 until copied or
-   abandoned, worker frees only at refs==0.  On the copied path the
-   waiter zeroes a->msgport after taking it so cleanup does not
-   deallocate twice.  Cap is the shared ABANDON_MAX_WORKERS. */
+/* Abandon worker for the getmsgport relay (task2pid ->
+   getmsgport).  Heap arg owns its +1s, since the caller's rights
+   may die at abandon; waiter adopts msgport (zeroing its copy so
+   cleanup cannot deallocate twice) or abandons. */
 struct getmsgport_arg
 {
   mach_port_t namespace;
@@ -184,14 +179,10 @@ getmsgport_worker (void *argp)
   return NULL;
 }
 
-/* Run the getmsgport relay with a caller-side bound: spawn the
-   worker under the shared cap and wait just past the watchdog's
-   first interrupt (RELAY_TIMEOUT_SECS+1, as translate does).
-   Returns 0 with *msgport_out valid (caller owns it), the relay
-   error, or ETIMEDOUT on abandon (worker owns cleanup; caller
-   falls back).  At cap or on spawn failure, runs inline
-   (interrupt-bounded only, the pre-abandon behavior).  Enters
-   with global_lock released, returns with it held (both paths). */
+/* Bounded getmsgport relay: worker under the shared cap, wait
+   RELAY_TIMEOUT_SECS+1.  ETIMEDOUT on abandon (caller falls back);
+   inline at cap.  Enters unlocked, returns with global_lock held.
+   On success *msgport_out is ours. */
 static error_t
 relay_getmsgport (mach_port_t namespace, mach_port_t task,
 		  mach_port_t *msgport_out)

@@ -82,33 +82,13 @@ message_demuxer (mach_msg_header_t *inp,
 pthread_mutex_t global_lock = PTHREAD_MUTEX_INITIALIZER;
 int startup_fallback;
 
-/* Relay brackets: per-thread slots + one scan watchdog, ported
-   from overlayfs layer_hurd.c (proven live there).  Each demux
-   thread claims a TLS slot once and keeps it while it lives;
-   slots recycle to a free list at thread exit (pthread key
-   destructor), so claims track LIVE pool size, not cumulative
-   thread creations.  The proc demux pool is unbounded and
-   non-shrinking (manage-multithread spawns on demand, threads
-   never exit), hence 4096 slots: sized unreachable by plausible
-   concurrent relays, not by pool reasoning.  Exhaustion (and
-   depth overflow past RELAY_MAX_DEPTH) still runs the bracket
-   unbounded: degradation to the pre-watchdog status quo, never
-   below it.  Abandoned translate workers claim slots only for
-   their own lifetime and are capped at ABANDON_MAX_WORKERS (8)
-   in any case, far below the table.
-
-   Counters are plain fields under relay_slots_lock (proc has no
-   atomics precedent; both are only touched with the lock held).
-   The watchdog-started flag is the one exception: tested on
-   every relay_begin before the lock, so plain __atomic builtins
-   (already used by libports pool code), declared int here.
-   __thread (not _Thread_local) is the gnu99-native TLS spelling
-   for this -std=gnu99 build; overlayfs uses _Thread_local under
-   gnu11.  Spawn failure of the watchdog retries on every
-   relay_begin until success (rate-limited log): first brackets
-   can occur mid-boot-storm under EAGAIN pressure, where the
-   overlayfs permanent-disarm posture (startup-time spawn) would
-   silently revert proc to unbounded for its lifetime. */
+/* Relay brackets: per-thread slots (TLS, recycled at thread exit
+   via a pthread key destructor) plus one scan watchdog.  The demux
+   pool is unbounded and never shrinks, hence 4096 slots; past that
+   (or RELAY_MAX_DEPTH) brackets run unbounded.  Counters are plain
+   fields under relay_slots_lock, except the watchdog-started flag,
+   tested lock-free with __atomic builtins.  Watchdog spawn failure
+   retries on every relay_begin. */
 #define RELAY_NSLOTS 4096
 #define RELAY_MAX_DEPTH 8
 
@@ -194,15 +174,10 @@ relay_signaller (void *arg)
   struct relay_signal_arg *a = arg;
   mach_port_t port = a->port;
   free (a);
-  /* The timeout arg is unused by libports servers (all current
-     RPCs on the object are cancelled); pass 0, as overlayfs does.
-     The signaller holds its own send right (taken at collect,
-     dropped here), so the name stays valid however the caller's
-     namespace object fares.  Known limit (measured in overlayfs):
-     a server whose demuxer thread is itself blocked in the wedged
-     handler may not process the interrupt either; the bound is
-     best-effort, guaranteed bounds need caller-side abandonment
-     (namespace_translate_pids). */
+  /* Timeout arg unused by libports servers; pass 0.  Our own send
+     right (taken at collect) keeps the name valid.  Best-effort: a
+     server blocked in the wedged handler may never process this;
+     guaranteed bounds need caller-side abandonment. */
   interrupt_operation (port, 0);
   mach_port_deallocate (mach_task_self (), port);
   return NULL;
@@ -273,15 +248,10 @@ relay_watchdog_thread (void *arg)
 	  bool spawned = false, live;
 	  struct relay_slot *s;
 
-	  /* The bracket may have closed while previous jobs were
-	     spawned.  Recheck under the lock: only interrupt the
-	     exact bracket collected (slot, level, port and
-	     generation all match, still marked signalled).  The
-	     generation check matters: a level closed and reused by
-	     a fresh bracket at the same depth with the same port,
-	     itself since marked signalled, would otherwise pass a
-	     port+flag recheck and take the stale job's interrupt
-	     (or lose its own to the stale job's un-mark). */
+	  /* Recheck: the bracket may have closed (and its level been
+	     reused) while earlier jobs spawned.  The generation
+	     check stops a stale job interrupting or un-marking a
+	     younger bracket at the same slot/level/port. */
 	  pthread_mutex_lock (&relay_slots_lock);
 	  s = &relay_slots[jobs[i].slot];
 	  live = s->depth > jobs[i].lvl
@@ -387,15 +357,10 @@ relay_begin (mach_port_t port)
     }
 
   pthread_mutex_lock (&relay_slots_lock);
-  /* Hold a send right for the bracket's lifetime: the watchdog
-     interrupts s->ports[depth] by name, and a name whose object
-     was dropped mid-call could already name a different port.
-     Every caller holds its own right across the call, so taking
-     ours cannot race a recycle; if it fails anyway the name was
-     already dead here, so count the bracket as overflow
-     (unbounded, paired by relay_end's unpushed path) instead of
-     storing a dead name the watchdog would interrupt by mistake
-     and relay_end would deallocate as bogus. */
+  /* Hold a send right for the bracket's lifetime so the watchdog
+     cannot interrupt a recycled name.  On failure the name was
+     already dead: count as overflow (unbounded) rather than
+     storing it. */
   if (s->depth < RELAY_MAX_DEPTH
       && mach_port_mod_refs (mach_task_self (), port,
 			     MACH_PORT_RIGHT_SEND, +1) == 0)
@@ -422,18 +387,10 @@ relay_end (bool pushed, error_t err)
   bool timed_out = false;
   mach_port_t done_port = MACH_PORT_NULL;
 
-  /* PUSHED (from relay_begin's return) is the sole authority for
-     pop/no-pop of a tracked level.  When false nothing tracked was
-     taken: no pop, no right drop, error passes through unchanged
-     (no ETIMEDOUT attribution is possible).  One accounting duty
-     remains on that path: an overflow begin (depth was full,
-     relay_begin returned false and incremented overflow) pairs
-     with exactly this end, so decrement here.  Decrementing on the
-     pushed path instead would eat a tracked level's pop: the
-     overflow end already returned without decrementing, leaving
-     overflow>0 for the next tracked end to consume in place of
-     its depth pop, stranding that level (port right leaked,
-     stale deadline re-signalled by the watchdog) forever. */
+  /* PUSHED is the sole pop authority.  When false, decrement
+     overflow instead: an overflow begin pairs with exactly this
+     end, and decrementing on the pushed path would eat a tracked
+     level's pop and strand it. */
   s = relay_my_slot;
   if (!pushed)
     {
