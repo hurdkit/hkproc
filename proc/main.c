@@ -84,16 +84,18 @@ int startup_fallback;
 
 /* Relay brackets: per-thread slots + one scan watchdog, ported
    from overlayfs layer_hurd.c (proven live there).  Each demux
-   thread claims a TLS slot once and keeps it; slots are never
-   recycled, so claims track pool size.  The proc demux pool is
-   unbounded and non-shrinking (manage-multithread spawns on
-   demand, threads never exit), hence 4096 slots (~256B each,
-   ~1MB BSS): sized unreachable by plausible concurrent relays,
-   not by pool reasoning.  Exhaustion (and depth overflow past
-   RELAY_MAX_DEPTH) runs the bracket unbounded: degradation to
-   the pre-watchdog status quo, never below it.  Abandoned
-   translate workers claim slots permanently but are capped at
-   TRANSLATE_MAX_WORKERS (8) in mgt.c, far below the table.
+   thread claims a TLS slot once and keeps it while it lives;
+   slots recycle to a free list at thread exit (pthread key
+   destructor), so claims track LIVE pool size, not cumulative
+   thread creations.  The proc demux pool is unbounded and
+   non-shrinking (manage-multithread spawns on demand, threads
+   never exit), hence 4096 slots: sized unreachable by plausible
+   concurrent relays, not by pool reasoning.  Exhaustion (and
+   depth overflow past RELAY_MAX_DEPTH) still runs the bracket
+   unbounded: degradation to the pre-watchdog status quo, never
+   below it.  Abandoned translate workers claim slots only for
+   their own lifetime and are capped at ABANDON_MAX_WORKERS (8)
+   in any case, far below the table.
 
    Counters are plain fields under relay_slots_lock (proc has no
    atomics precedent; both are only touched with the lock held).
@@ -135,6 +137,43 @@ static unsigned long relay_next_slot;
 static unsigned long relay_next_seq;
 static int relay_watchdog_started;
 static unsigned long relay_watchdog_failures;
+/* Free list of slots returned by exited threads (stack under
+   relay_slots_lock; relay_free_count entries valid).  Demux pool
+   threads never exit, so in practice only short-lived abandon
+   workers recycle; without this each worker spawn permanently
+   burned one slot and cumulative churn at the cap degraded every
+   later bracket on new threads to unbounded. */
+static unsigned relay_free_stack[RELAY_NSLOTS];
+static unsigned relay_free_count;
+static pthread_key_t relay_slot_key;
+static pthread_once_t relay_slot_key_once = PTHREAD_ONCE_INIT;
+
+static void
+relay_slot_release (void *arg)
+{
+  /* Runs at thread exit (pthread key destructor).  The exiting
+     thread must have closed all its brackets (workers end their
+     bracket inside RELAY_RPC before cleanup; pool threads never
+     exit), so depth is 0 here; if that invariant ever breaks,
+     leak the slot rather than hand a live bracket to the next
+     claimant. */
+  unsigned idx = (unsigned) (uintptr_t) arg - 1;
+  struct relay_slot *s;
+  if (idx >= RELAY_NSLOTS)
+    return;
+  pthread_mutex_lock (&relay_slots_lock);
+  s = &relay_slots[idx];
+  if (s->depth == 0 && s->overflow == 0
+      && relay_free_count < RELAY_NSLOTS)
+    relay_free_stack[relay_free_count++] = idx;
+  pthread_mutex_unlock (&relay_slots_lock);
+}
+
+static void
+relay_slot_make_key (void)
+{
+  pthread_key_create (&relay_slot_key, relay_slot_release);
+}
 
 static uint64_t
 relay_now_ms (void)
@@ -260,16 +299,18 @@ relay_watchdog_thread (void *arg)
 	    pthread_detach (th);
 	  else
 	    {
-	      /* Spawn failed: un-mark the exact generation so the
-		 next tick retries instead of losing this bracket's
-		 one interrupt. */
+	      /* Spawn failed (or no heap for the arg): un-mark the exact
+		 generation so the next tick retries instead of losing
+		 this bracket's one interrupt.  Requires signalled
+		 still set, matching the live recheck above. */
 	      free (a);
 	      mach_port_deallocate (mach_task_self (), jobs[i].port);
 	      pthread_mutex_lock (&relay_slots_lock);
 	      s = &relay_slots[jobs[i].slot];
 	      if (s->depth > jobs[i].lvl
 		  && s->ports[jobs[i].lvl] == jobs[i].port
-		  && s->seq[jobs[i].lvl] == jobs[i].seq)
+		  && s->seq[jobs[i].lvl] == jobs[i].seq
+		  && s->signalled[jobs[i].lvl])
 		s->signalled[jobs[i].lvl] = false;
 	      pthread_mutex_unlock (&relay_slots_lock);
 	    }
@@ -312,17 +353,45 @@ relay_begin (mach_port_t port)
   if (!s)
     {
       unsigned idx;
+      pthread_once (&relay_slot_key_once, relay_slot_make_key);
       pthread_mutex_lock (&relay_slots_lock);
-      idx = relay_next_slot++;
+      if (relay_free_count > 0)
+	idx = relay_free_stack[--relay_free_count];
+      else if (relay_next_slot < RELAY_NSLOTS)
+	/* Only consume a fresh index when one is available:
+	   repeated claims past exhaustion must not run the
+	   counter away (thread churn at the cap would otherwise
+	   burn index space pointlessly, though wrap is
+	   unreachable). */
+	idx = relay_next_slot++;
+      else
+	{
+	  pthread_mutex_unlock (&relay_slots_lock);
+	  return false;
+	}
       pthread_mutex_unlock (&relay_slots_lock);
-      if (idx >= RELAY_NSLOTS)
-	return false;	/* exhausted: bracket runs unbounded */
       s = &relay_slots[idx];
       relay_my_slot = s;
+      /* Register recycling at thread exit (value is idx+1 so a
+	 legitimate slot 0 is distinguishable from unset).  If key
+	 creation failed above the slot simply never recycles,
+	 the pre-recycling behavior. */
+      pthread_setspecific (relay_slot_key, (void *) (uintptr_t) (idx + 1));
     }
 
   pthread_mutex_lock (&relay_slots_lock);
-  if (s->depth < RELAY_MAX_DEPTH)
+  /* Hold a send right for the bracket's lifetime: the watchdog
+     interrupts s->ports[depth] by name, and a name whose object
+     was dropped mid-call could already name a different port.
+     Every caller holds its own right across the call, so taking
+     ours cannot race a recycle; if it fails anyway the name was
+     already dead here, so count the bracket as overflow
+     (unbounded, paired by relay_end's unpushed path) instead of
+     storing a dead name the watchdog would interrupt by mistake
+     and relay_end would deallocate as bogus. */
+  if (s->depth < RELAY_MAX_DEPTH
+      && mach_port_mod_refs (mach_task_self (), port,
+			     MACH_PORT_RIGHT_SEND, +1) == 0)
     {
       s->ports[s->depth] = port;
       s->deadlines[s->depth] =
@@ -331,13 +400,6 @@ relay_begin (mach_port_t port)
       /* Fresh generation per bracket (ABA guard, see watchdog). */
       s->seq[s->depth] = ++relay_next_seq;
       s->depth++;
-      /* Hold a send right for the bracket's lifetime: the
-	 watchdog interrupts s->ports[depth] by name, and a name
-	 whose object was dropped mid-call could already name a
-	 different port.  Every caller holds its own right across
-	 the call, so taking ours cannot race a recycle. */
-      mach_port_mod_refs (mach_task_self (), port,
-			  MACH_PORT_RIGHT_SEND, +1);
       pushed = true;
     }
   else
@@ -353,14 +415,36 @@ relay_end (bool pushed, error_t err)
   bool timed_out = false;
   mach_port_t done_port = MACH_PORT_NULL;
 
-  /* PUSHED (from relay_begin's return) is the sole pop authority.
-     When false nothing was taken: no pop, no right drop, error
-     passes through unchanged (no ETIMEDOUT remap). */
-  if (!pushed)
-    return err;
+  /* PUSHED (from relay_begin's return) is the sole authority for
+     pop/no-pop of a tracked level.  When false nothing tracked was
+     taken: no pop, no right drop, error passes through unchanged
+     (no ETIMEDOUT attribution is possible).  One accounting duty
+     remains on that path: an overflow begin (depth was full,
+     relay_begin returned false and incremented overflow) pairs
+     with exactly this end, so decrement here.  Decrementing on the
+     pushed path instead would eat a tracked level's pop: the
+     overflow end already returned without decrementing, leaving
+     overflow>0 for the next tracked end to consume in place of
+     its depth pop, stranding that level (port right leaked,
+     stale deadline re-signalled by the watchdog) forever. */
   s = relay_my_slot;
+  if (!pushed)
+    {
+      if (s)
+	{
+	  pthread_mutex_lock (&relay_slots_lock);
+	  if (s->overflow > 0)
+	    s->overflow--;
+	  pthread_mutex_unlock (&relay_slots_lock);
+	}
+      return err;
+    }
   if (!s)
-    return err;	/* pushed implies a slot was claimed; defensive */
+    return err;	/* pushed implies a slot was claimed; defensive.
+			   The retained right cannot be dropped without
+			   the slot level identifying the port, but this
+			   branch is unreachable: relay_begin sets
+			   relay_my_slot before returning true. */
 
   pthread_mutex_lock (&relay_slots_lock);
   if (s->depth > 0)

@@ -69,7 +69,6 @@ check_owner (struct proc *proc1, struct proc *proc2)
   return 1;
 }
 
-
 /* Implement S_proc_pid2task as described in <hurd/process.defs>. */
 kern_return_t
 S_proc_pid2task (struct proc *callerp,
@@ -196,10 +195,8 @@ relay_task2proc (mach_port_t namespace, mach_port_t task,
       return err;
     }
 
-  a->namespace = namespace;
-  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
-  a->task = task;
-  mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
   a->outproc = MACH_PORT_NULL;
   a->err = 0;
   a->done = 0;
@@ -207,15 +204,7 @@ relay_task2proc (mach_port_t namespace, mach_port_t task,
   pthread_cond_init (&a->finished, NULL);
   pthread_mutex_init (&a->lock, NULL);
 
-  pthread_mutex_lock (&translate_workers_lock);
-  if (translate_workers_live < ABANDON_MAX_WORKERS)
-    {
-      translate_workers_live++;
-      spawned = !pthread_create (&worker, NULL, task2proc_worker, a);
-      if (!spawned)
-	translate_workers_live--;
-    }
-  pthread_mutex_unlock (&translate_workers_lock);
+  spawned = abandon_spawn (task2proc_worker, a, &worker);
 
   if (!spawned)
     {
@@ -235,22 +224,16 @@ relay_task2proc (mach_port_t namespace, mach_port_t task,
       return err;
     }
 
-  pthread_detach (worker);
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
 
   pthread_mutex_lock (&a->lock);
-  while (!a->done)
+  if (!abandon_wait (&a->done, &a->refs, &a->finished,
+                        &a->lock, &deadline))
     {
-      err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
-      if (!a->done && (err == ETIMEDOUT || err == EINTR))
-	{
-	  a->refs = 0;
-	  pthread_cond_broadcast (&a->finished);
-	  pthread_mutex_unlock (&a->lock);
-	  pthread_mutex_lock (&global_lock);
-	  return ETIMEDOUT;
-	}
+      pthread_mutex_unlock (&a->lock);
+      pthread_mutex_lock (&global_lock);
+      return ETIMEDOUT;
     }
   err = a->err;
   if (!err)
@@ -301,7 +284,15 @@ S_proc_task2proc (struct proc *callerp,
       if (MACH_PORT_VALID (relay_out))
 	mach_port_deallocate (mach_task_self (), relay_out);
 
-      /* Fallback (global_lock held).  */
+      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
+	looked up before the lock was dropped for the relay, and the
+	exit path (complete_exit, also under global_lock) may have
+	removed and freed it meanwhile.  Re-find returns NULL for a
+	gone record; a recycled pid answers for its new holder,
+	which is the correct pid-keyed semantics. */
+      p = task_find_nocreate (t);
+      if (!p)
+	return ESRCH;
     }
 
   *outproc = ports_get_right (p);
@@ -367,14 +358,21 @@ S_proc_pid2proc (struct proc *callerp,
       if (MACH_PORT_VALID (relay_out))
 	mach_port_deallocate (mach_task_self (), relay_out);
 
-      /* Fallback (global_lock held).  */
+      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
+	looked up before the lock was dropped for the relay, and the
+	exit path (complete_exit, also under global_lock) may have
+	removed and freed it meanwhile.  Re-find returns NULL for a
+	gone record; a recycled pid answers for its new holder,
+	which is the correct pid-keyed semantics. */
+      p = pid_find_allow_zombie (pid);
+      if (!p)
+	return ESRCH;
     }
 
   *outproc = ports_get_right (p);
   *outproc_type = MACH_MSG_TYPE_MAKE_SEND;
   return 0;
 }
-
 
 /* Read a string starting at address ADDR in task T; set *STR to point at
    newly malloced storage holding it, and *LEN to its length with null.  */
@@ -549,7 +547,6 @@ get_string_array (task_t t,
   return 0;
 }
 
-
 /* Abandon worker for the getprocargs/getprocenv relays (WHICH
    selects).  Same buffer rule as pidarray (pgrp.c): worker
    starts from buf=NULL/len=0 and owns what the stub allocates;
@@ -637,10 +634,8 @@ relay_strarray (mach_port_t namespace, mach_port_t task, int which,
       return err;
     }
 
-  a->namespace = namespace;
-  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
-  a->task = task;
-  mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
   a->pid_sub = 0;
   a->buf = NULL;
   a->len = 0;
@@ -651,15 +646,7 @@ relay_strarray (mach_port_t namespace, mach_port_t task, int which,
   pthread_cond_init (&a->finished, NULL);
   pthread_mutex_init (&a->lock, NULL);
 
-  pthread_mutex_lock (&translate_workers_lock);
-  if (translate_workers_live < ABANDON_MAX_WORKERS)
-    {
-      translate_workers_live++;
-      spawned = !pthread_create (&worker, NULL, strarray_worker, a);
-      if (!spawned)
-	translate_workers_live--;
-    }
-  pthread_mutex_unlock (&translate_workers_lock);
+  spawned = abandon_spawn (strarray_worker, a, &worker);
 
   if (!spawned)
     {
@@ -685,22 +672,16 @@ relay_strarray (mach_port_t namespace, mach_port_t task, int which,
       return err;
     }
 
-  pthread_detach (worker);
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
 
   pthread_mutex_lock (&a->lock);
-  while (!a->done)
+  if (!abandon_wait (&a->done, &a->refs, &a->finished,
+                        &a->lock, &deadline))
     {
-      err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
-      if (!a->done && (err == ETIMEDOUT || err == EINTR))
-	{
-	  a->refs = 0;
-	  pthread_cond_broadcast (&a->finished);
-	  pthread_mutex_unlock (&a->lock);
-	  pthread_mutex_lock (&global_lock);
-	  return ETIMEDOUT;
-	}
+      pthread_mutex_unlock (&a->lock);
+      pthread_mutex_lock (&global_lock);
+      return ETIMEDOUT;
     }
   err = a->err;
   if (!err)
@@ -751,7 +732,15 @@ S_proc_getprocargs (struct proc *callerp,
       if (relay_buf)
 	vm_deallocate (mach_task_self (), (vm_address_t) relay_buf, relay_len);
 
-      /* Fallback (global_lock held).  */
+      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
+	looked up before the lock was dropped for the relay, and the
+	exit path (complete_exit, also under global_lock) may have
+	removed and freed it meanwhile.  Re-find returns NULL for a
+	gone record; a recycled pid answers for its new holder,
+	which is the correct pid-keyed semantics. */
+      p = pid_find (pid);
+      if (!p)
+	return ESRCH;
     }
 
   return get_string_array (p->p_task, p->p_argv, (vm_address_t *) buf, buflen);
@@ -791,7 +780,15 @@ S_proc_getprocenv (struct proc *callerp,
       if (relay_buf)
 	vm_deallocate (mach_task_self (), (vm_address_t) relay_buf, relay_len);
 
-      /* Fallback (global_lock held).  */
+      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
+	looked up before the lock was dropped for the relay, and the
+	exit path (complete_exit, also under global_lock) may have
+	removed and freed it meanwhile.  Re-find returns NULL for a
+	gone record; a recycled pid answers for its new holder,
+	which is the correct pid-keyed semantics. */
+      p = pid_find (pid);
+      if (!p)
+	return ESRCH;
     }
 
   return get_string_array (p->p_task, p->p_envp, (vm_address_t *)buf, buflen);
@@ -946,10 +943,8 @@ relay_procinfo (mach_port_t namespace, mach_port_t task, int *flags_io,
       return err;
     }
 
-  a->namespace = namespace;
-  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
-  a->task = task;
-  mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
   a->pid_sub = 0;
   a->flags = *flags_io;
   a->piarray = NULL;
@@ -964,15 +959,7 @@ relay_procinfo (mach_port_t namespace, mach_port_t task, int *flags_io,
   pthread_cond_init (&a->finished, NULL);
   pthread_mutex_init (&a->lock, NULL);
 
-  pthread_mutex_lock (&translate_workers_lock);
-  if (translate_workers_live < ABANDON_MAX_WORKERS)
-    {
-      translate_workers_live++;
-      spawned = !pthread_create (&worker, NULL, procinfo_worker, a);
-      if (!spawned)
-	translate_workers_live--;
-    }
-  pthread_mutex_unlock (&translate_workers_lock);
+  spawned = abandon_spawn (procinfo_worker, a, &worker);
 
   if (!spawned)
     {
@@ -1023,22 +1010,16 @@ relay_procinfo (mach_port_t namespace, mach_port_t task, int *flags_io,
       return err;
     }
 
-  pthread_detach (worker);
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
 
   pthread_mutex_lock (&a->lock);
-  while (!a->done)
+  if (!abandon_wait (&a->done, &a->refs, &a->finished,
+                        &a->lock, &deadline))
     {
-      err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
-      if (!a->done && (err == ETIMEDOUT || err == EINTR))
-	{
-	  a->refs = 0;
-	  pthread_cond_broadcast (&a->finished);
-	  pthread_mutex_unlock (&a->lock);
-	  pthread_mutex_lock (&global_lock);
-	  return ETIMEDOUT;
-	}
+      pthread_mutex_unlock (&a->lock);
+      pthread_mutex_lock (&global_lock);
+      return ETIMEDOUT;
     }
   err = a->err;
   if (!err)
@@ -1194,7 +1175,15 @@ S_proc_getprocinfo (struct proc *callerp,
 	  *waits_len = 0;
 	}
 
-      /* Fallback (global_lock held by helper).  */
+      /* Fallback (global_lock held by helper).  Revalidate the record under the re-acquired global_lock: it was
+	looked up before the lock was dropped for the relay, and the
+	exit path (complete_exit, also under global_lock) may have
+	removed and freed it meanwhile.  Re-find returns NULL for a
+	gone record; a recycled pid answers for its new holder,
+	which is the correct pid-keyed semantics. */
+      p = pid_find (pid);
+      if (!p)
+	return ESRCH;
     }
 
   task = p->p_task;
@@ -1565,10 +1554,8 @@ relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
       pthread_mutex_lock (&global_lock);
       return err;
     }
-  a->namespace = namespace;
-  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
-  a->task = task;
-  mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
   a->pid_sub = 0;
   a->leader_sub = 0;
   a->err = 0;
@@ -1576,15 +1563,7 @@ relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
   a->refs = 1;
   pthread_cond_init (&a->finished, NULL);
   pthread_mutex_init (&a->lock, NULL);
-  pthread_mutex_lock (&translate_workers_lock);
-  if (translate_workers_live < ABANDON_MAX_WORKERS)
-    {
-      translate_workers_live++;
-      spawned = !pthread_create (&worker, NULL, loginid_worker, a);
-      if (!spawned)
-	translate_workers_live--;
-    }
-  pthread_mutex_unlock (&translate_workers_lock);
+  spawned = abandon_spawn (loginid_worker, a, &worker);
   if (!spawned)
     {
       pid_t pid_sub = 0, leader_sub = 0;
@@ -1602,21 +1581,15 @@ relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
       pthread_mutex_lock (&global_lock);
       return err;
     }
-  pthread_detach (worker);
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
   pthread_mutex_lock (&a->lock);
-  while (!a->done)
+  if (!abandon_wait (&a->done, &a->refs, &a->finished,
+                        &a->lock, &deadline))
     {
-      err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
-      if (!a->done && (err == ETIMEDOUT || err == EINTR))
-	{
-	  a->refs = 0;
-	  pthread_cond_broadcast (&a->finished);
-	  pthread_mutex_unlock (&a->lock);
-	  pthread_mutex_lock (&global_lock);
-	  return ETIMEDOUT;
-	}
+      pthread_mutex_unlock (&a->lock);
+      pthread_mutex_lock (&global_lock);
+      return ETIMEDOUT;
     }
   err = a->err;
   if (!err)
@@ -1655,10 +1628,8 @@ relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
       pthread_mutex_lock (&global_lock);
       return err;
     }
-  a->namespace = namespace;
-  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
-  a->task = task;
-  mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
   a->pid_sub = 0;
   a->arr = NULL;
   a->n = 0;
@@ -1667,15 +1638,7 @@ relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
   a->refs = 1;
   pthread_cond_init (&a->finished, NULL);
   pthread_mutex_init (&a->lock, NULL);
-  pthread_mutex_lock (&translate_workers_lock);
-  if (translate_workers_live < ABANDON_MAX_WORKERS)
-    {
-      translate_workers_live++;
-      spawned = !pthread_create (&worker, NULL, loginpids_worker, a);
-      if (!spawned)
-	translate_workers_live--;
-    }
-  pthread_mutex_unlock (&translate_workers_lock);
+  spawned = abandon_spawn (loginpids_worker, a, &worker);
   if (!spawned)
     {
       pid_t pid_sub = 0;
@@ -1698,21 +1661,15 @@ relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
       pthread_mutex_lock (&global_lock);
       return err;
     }
-  pthread_detach (worker);
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
   pthread_mutex_lock (&a->lock);
-  while (!a->done)
+  if (!abandon_wait (&a->done, &a->refs, &a->finished,
+                        &a->lock, &deadline))
     {
-      err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
-      if (!a->done && (err == ETIMEDOUT || err == EINTR))
-	{
-	  a->refs = 0;
-	  pthread_cond_broadcast (&a->finished);
-	  pthread_mutex_unlock (&a->lock);
-	  pthread_mutex_lock (&global_lock);
-	  return ETIMEDOUT;
-	}
+      pthread_mutex_unlock (&a->lock);
+      pthread_mutex_lock (&global_lock);
+      return ETIMEDOUT;
     }
   err = a->err;
   if (!err)
@@ -1764,7 +1721,15 @@ S_proc_getloginid (struct proc *callerp,
 	    }
 	}
 
-      /* Fallback (global_lock held).  */
+      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
+	looked up before the lock was dropped for the relay, and the
+	exit path (complete_exit, also under global_lock) may have
+	removed and freed it meanwhile.  Re-find returns NULL for a
+	gone record; a recycled pid answers for its new holder,
+	which is the correct pid-keyed semantics. */
+      proc = pid_find (pid);
+      if (!proc)
+	return ESRCH;
     }
 
   for (p = proc; !p->p_loginleader; p = p->p_parent)
@@ -1819,7 +1784,13 @@ S_proc_getloginpids (struct proc *callerp,
 	vm_deallocate (mach_task_self (), (vm_address_t) relay_arr,
 		       relay_n * sizeof (pid_t));
 
-      /* Fallback (global_lock held).  */
+      /* Fallback (global_lock held).  Revalidate the record under the re-acquired global_lock: it was
+	looked up before the lock was dropped for the relay, and the
+	exit path (complete_exit, also under global_lock) may have
+	removed and freed it meanwhile.  Re-find returns NULL for a
+	gone record; a recycled pid answers for its new holder,
+	which is the correct pid-keyed semantics. */
+      l = pid_find (id);
     }
 
   if (!l || !l->p_loginleader)

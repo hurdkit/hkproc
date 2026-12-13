@@ -294,6 +294,76 @@ struct proc *namespace_find_root (struct proc *);
 extern pthread_mutex_t translate_workers_lock;
 extern int translate_workers_live;
 #define ABANDON_MAX_WORKERS 8
+
+/* Shared abandon-wait tail for every relay_* helper: with A_LOCK
+   held, wait until *DONE or DEADLINE (RELAY_TIMEOUT_SECS+1 past
+   spawn, set by the caller).  EINTR (e.g. hurd_thread_cancel of
+   the waiter) retries the timed wait: the absolute deadline is
+   unchanged, so only a real timeout abandons, never a bare wakeup
+   with the worker mid-RPC (copying then would read worker buffers
+   under the writer).  On timeout, drop *REFS and broadcast so the
+   worker owns cleanup once its RPC returns; caller unlocks and
+   re-locks global_lock.  Returns false on timeout (abandoned),
+   true when done.  A_LOCK stays held on true so the caller can
+   copy under it; on false it is still held for the broadcast and
+   the caller unlocks. */
+static inline bool
+abandon_wait (int *done, int *refs, pthread_cond_t *finished,
+	      pthread_mutex_t *lock, const struct timespec *deadline)
+{
+  error_t err = 0;
+  while (!*done)
+    {
+      err = pthread_cond_timedwait (finished, lock, deadline);
+      if (!*done && err == ETIMEDOUT)
+	{
+	  *refs = 0;
+	  pthread_cond_broadcast (finished);
+	  return false;
+	}
+    }
+  return true;
+}
+
+/* Take the worker's own +1 on PORT for an abandon arg, or return
+   MACH_PORT_NULL on failure.  Failure means the name is already
+   dead in our table (the owning proc's exit path dropped the last
+   ref while global_lock was dropped for the relay): storing the
+   dead name would let the worker RPC to a recycled port name, and
+   the cleanup deallocate would log bogus-port noise.  Recording
+   NULL instead makes the worker fail fast on a null destination
+   and the cleanup deallocate a harmless null. */
+static inline mach_port_t
+abandon_take_ref (mach_port_t port)
+{
+  if (mach_port_mod_refs (mach_task_self (), port,
+			  MACH_PORT_RIGHT_SEND, +1) == 0)
+    return port;
+  return MACH_PORT_NULL;
+}
+
+/* Claim one abandon-worker slot under the shared cap and spawn
+   WORKER(ARG).  On success the worker is detached and *out_worker
+   is set; the worker drops the cap count when it frees ARG.  On
+   cap/spawn failure returns false with the count unchanged and
+   the caller runs its relay inline (its existing fallback). */
+static inline bool
+abandon_spawn (void *(*worker) (void *), void *arg, pthread_t *out_worker)
+{
+  bool spawned = false;
+  pthread_mutex_lock (&translate_workers_lock);
+  if (translate_workers_live < ABANDON_MAX_WORKERS)
+    {
+      translate_workers_live++;
+      spawned = !pthread_create (out_worker, NULL, worker, arg);
+      if (!spawned)
+	translate_workers_live--;
+    }
+  pthread_mutex_unlock (&translate_workers_lock);
+  if (spawned)
+    pthread_detach (*out_worker);
+  return spawned;
+}
 void process_has_exited (struct proc *);
 void alert_parent (struct proc *);
 void alert_parent_if_pending (struct proc *);

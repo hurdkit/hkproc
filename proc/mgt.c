@@ -1094,7 +1094,6 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
   struct translate_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
-  int err;
 
   if (a == NULL)
     {
@@ -1112,10 +1111,11 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
       return ENOMEM;
     }
   memcpy (a->sub_pids, pids, pids_len * sizeof *a->sub_pids);
-  a->namespace = namespace;
   /* The worker's own right: the name must stay valid while it runs,
-     including after this caller has timed out and returned. */
-  mach_port_mod_refs (mach_task_self (), namespace, MACH_PORT_RIGHT_SEND, +1);
+     including after this caller has timed out and returned.  Null
+     on failure (name already dead): the worker then fails fast
+     instead of RPCing to a recycled name. */
+  a->namespace = abandon_take_ref (namespace);
   a->len = pids_len;
   a->done = 0;
   a->refs = 1;
@@ -1125,16 +1125,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
   /* Claim a worker slot under the cap; at the cap (or on spawn
      failure) run inline below instead of leaking another thread
      against a wedged namespace. */
-  int spawned = 0;
-  pthread_mutex_lock (&translate_workers_lock);
-  if (translate_workers_live < ABANDON_MAX_WORKERS)
-    {
-      translate_workers_live++;
-      spawned = ! pthread_create (&worker, NULL, translate_worker, a);
-      if (! spawned)
-	translate_workers_live--;
-    }
-  pthread_mutex_unlock (&translate_workers_lock);
+  int spawned = abandon_spawn (translate_worker, a, &worker);
   if (! spawned)
     {
       /* At cap or spawn failure: fall back to running inline
@@ -1151,8 +1142,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
     }
   else
     {
-      pthread_detach (worker);
-
+    
       /* Bound the wait just past the watchdog's first interrupt
 	 (RELAY_TIMEOUT_SECS), so the common case still completes
 	 through the interrupt path with results in hand. */
@@ -1160,25 +1150,16 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
       deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
 
       pthread_mutex_lock (&a->lock);
-      /* Loop on spurious wakeups: only done or a real timeout may
-	 release us, never a bare wakeup with the worker mid-loop
-	 (copying then would read tasks[] under the writer). */
-      while (! a->done)
+      if (!abandon_wait (&a->done, &a->refs, &a->finished,
+			 &a->lock, &deadline))
 	{
-	  err = pthread_cond_timedwait (&a->finished, &a->lock, &deadline);
-	  if (! a->done && (err == ETIMEDOUT || err == EINTR))
-	    {
-	      /* Abandon: the worker owns the arg from here; it
-		 releases any rights it eventually obtains.  Report
-		 a timeout so callers take their fallback path. */
-	      a->refs = 0;
-	      pthread_cond_broadcast (&a->finished);
-	      pthread_mutex_unlock (&a->lock);
-	      /* The worker drops the arg's namespace ref in its
-		 cleanup. */
-	      pthread_mutex_lock (&global_lock);
-	      return ETIMEDOUT;
-	    }
+	  /* Abandon: the worker owns the arg from here; it releases
+	     any rights it eventually obtains (including the namespace
+	     ref) and drops the cap count.  Report a timeout so
+	     callers take their fallback path. */
+	  pthread_mutex_unlock (&a->lock);
+	  pthread_mutex_lock (&global_lock);
+	  return ETIMEDOUT;
 	}
       /* Done: results are ours to copy while refs still pins the
 	 arg; zero each consumed slot so the worker's cleanup does
@@ -1212,8 +1193,10 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
   if (! spawned)
     {
       /* Inline fallback ran the loop itself: no worker exists to
-	 free the arg, so do it here. */
-      mach_port_deallocate (mach_task_self (), namespace);
+	 free the arg, so do it here.  Drop the arg's taken ref
+	 (null when abandon_take_ref failed: the caller's own ref
+	 in NAMESPACE must survive untouched). */
+      mach_port_deallocate (mach_task_self (), a->namespace);
       free (a->sub_pids);
       free (a->tasks);
       pthread_cond_destroy (&a->finished);
@@ -1748,6 +1731,12 @@ struct relay_send_arg
   pthread_mutex_t lock;
 };
 
+/* Counted under the same ABANDON_MAX_WORKERS cap as the relay
+   abandon workers: an abandoned sender is a leaked thread blocked
+   in its send, so senders against a wedged namespace forwarder
+   must not pile up unbounded (boot storms time out every send).
+   At the cap the caller sends inline (unbounded, the
+   pre-watchdog behavior) rather than leaking another thread. */
 static void *
 relay_send_thread (void *arg)
 {
@@ -1764,9 +1753,18 @@ relay_send_thread (void *arg)
   while (a->refs > 0)
     pthread_cond_wait (&a->finished, &a->lock);
   pthread_mutex_unlock (&a->lock);
+  /* Drop the sender's own +1s (null-safe: taken refs only, see
+     abandon_take_ref).  The one-way stub already consumed its
+     message copies by the time the send returned. */
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
+  mach_port_deallocate (mach_task_self (), a->parent);
   pthread_cond_destroy (&a->finished);
   pthread_mutex_destroy (&a->lock);
   free (a);
+  pthread_mutex_lock (&translate_workers_lock);
+  translate_workers_live--;
+  pthread_mutex_unlock (&translate_workers_lock);
   return NULL;
 }
 
@@ -1783,23 +1781,34 @@ relay_send_bounded (mach_port_t namespace, mach_port_t task, mach_port_t parent)
        the pre-watchdog behavior. */
     return mach_notify_new_task (namespace, task, parent);
 
-  a->namespace = namespace;
-  a->task = task;
-  a->parent = parent;
+  /* Own +1s for the sender thread: on abandon the waiter returns
+     and the demuxer's consume semantics drop the caller's rights,
+     so without our own the names could be recycled under the
+     still-sending thread.  Null on failure (already-dead name):
+     the send then fails fast with invalid-dest, which the caller
+     already tolerates as a dead destination. */
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->parent = abandon_take_ref (parent);
   a->err = 0;
   a->done = 0;
   a->refs = 1;
   pthread_cond_init (&a->finished, NULL);
   pthread_mutex_init (&a->lock, NULL);
 
-  if (pthread_create (&send_thread, NULL, relay_send_thread, a))
+  if (!abandon_spawn (relay_send_thread, a, &send_thread))
     {
+      /* Drop our +1s before the inline send consumes the caller's
+	 refs (null-safe; sender cleanup owns them on the spawned
+	 path, nobody owns them here). */
+      mach_port_deallocate (mach_task_self (), a->namespace);
+      mach_port_deallocate (mach_task_self (), a->task);
+      mach_port_deallocate (mach_task_self (), a->parent);
       pthread_cond_destroy (&a->finished);
       pthread_mutex_destroy (&a->lock);
       free (a);
       return mach_notify_new_task (namespace, task, parent);
     }
-  pthread_detach (send_thread);
 
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += RELAY_TIMEOUT_SECS;
@@ -1824,7 +1833,10 @@ relay_send_bounded (mach_port_t namespace, mach_port_t task, mach_port_t parent)
       /* Abandon the wait: drop our ref and wake the sender so it
 	 can destroy/free the arg itself once its send completes.
 	 EINTR (this thread was cancelled) takes the same path: the
-	 abandoned send still delivers the notification. */
+	 abandoned send still delivers the notification.  Unlike
+	 the abandon helpers above, EINTR here must abandon (the
+	 waiter thread itself was cancelled), not loop-retry: this
+	 is a single timedwait, not a loop. */
       a->refs = 0;
       pthread_cond_broadcast (&a->finished);
       pthread_mutex_unlock (&a->lock);
