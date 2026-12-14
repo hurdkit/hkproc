@@ -177,9 +177,9 @@ getsid_body (void *argp, struct relay_waiter *w)
   struct getsid_arg *a = argp;
   error_t err;
 
-  RELAY_RPC (a->namespace, err,
-	     err = relay_task_then_leg (a->namespace, a->task,
-					getsid_leg, a, &a->pid_sub));
+  RELAY_BRACKET (a->namespace, err,
+		 { err = relay_task_then_leg (a->namespace, a->task,
+					      getsid_leg, a, &a->pid_sub); });
   w->err = err;
 }
 
@@ -194,8 +194,7 @@ static void
 getsid_cleanup (void *argp)
 {
   struct getsid_arg *a = argp;
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
+  relay_drop_pair (a->namespace, a->task);
 }
 
 /* Bounded first leg of the getsid relay.  Enters with global_lock
@@ -215,8 +214,7 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
 
   if (!a)
     a = &stack_a;
-  a->namespace = abandon_take_ref (namespace);
-  a->task = abandon_take_ref (task);
+  relay_take_pair (namespace, task, &a->namespace, &a->task);
   a->pid_sub = 0;
   a->sid_sub = 0;
   a->sid_out = sid_out;
@@ -246,38 +244,25 @@ S_proc_getsid (struct proc *callerp,
 	 bounded by namespace_translate_pids.  Both re-acquire
 	 global_lock, so the err paths below drop it again before
 	 translate (which also expects it unlocked). */
-      error_t err;
+      error_t err = 0;
       pid_t sid_sub;
       struct timespec chain_deadline;
       relay_deadline_init (&chain_deadline);
 
-      /* Release global lock while talking to the other proc server.  */
-      pthread_mutex_unlock (&global_lock);
-
-      err = relay_getsid_firstleg (p->p_task_namespace, p->p_task,
-				   &sid_sub, &chain_deadline);
-      if (! err)
-	{
-	  /* First leg returned with global_lock held; translate
-	     expects it unlocked. */
-	  pthread_mutex_unlock (&global_lock);
-	  err = namespace_translate_pids (p->p_task_namespace, &sid_sub, 1,
-					  &chain_deadline);
-	  if (! err)
-	    {
-	      *sid = sid_sub;
-	      return 0;
-	    }
-	  /* Translate failure: lock held again, fall through. */
-	}
-      /* First-leg failure: helper already re-acquired; fall through. */
-
-      /* Fallback record revalidated under the re-acquired
-         global_lock (see the task2proc fallback: the exit
-         path may have freed it during the relay). */
-      p = pid_find (pid);
-      if (!p)
-	return ESRCH;
+      RELAY_CALL (err,
+		  (relay_getsid_firstleg (p->p_task_namespace, p->p_task,
+					  &sid_sub, &chain_deadline),
+		   err = 0,
+		   !err
+		     ? (pthread_mutex_unlock (&global_lock),
+			namespace_translate_pids (p->p_task_namespace,
+						  &sid_sub, 1,
+						  &chain_deadline))
+		     : err),
+		  { *sid = sid_sub; return 0; },
+		  p = pid_find (pid),
+		  if (!p)
+		    return ESRCH;);;
     }
 
   *sid = p->p_pgrp->pg_session->s_sid;
@@ -322,9 +307,9 @@ pidarray_body (void *argp, struct relay_waiter *w)
   /* Buffer rule: worker starts arr=NULL/n=0 (its own fresh
      buffer; the caller's MIG buffer is never touched, so it
      stays valid for the fallback after an abandon). */
-  RELAY_RPC (a->namespace, err,
-	     err = relay_task_then_leg (a->namespace, a->task,
-					pidarray_leg, a, &a->pid_sub));
+  RELAY_BRACKET (a->namespace, err,
+		 { err = relay_task_then_leg (a->namespace, a->task,
+					      pidarray_leg, a, &a->pid_sub); });
   w->err = err;
 }
 
@@ -345,8 +330,7 @@ pidarray_cleanup (void *argp)
   if (a->arr)
     vm_deallocate (mach_task_self (), (vm_address_t) a->arr,
 		   a->n * sizeof (pid_t));
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
+  relay_drop_pair (a->namespace, a->task);
 }
 
 /* Bounded first leg of a pid-array relay.  Enters with global_lock
@@ -367,8 +351,7 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
 
   if (!a)
     a = &stack_a;
-  a->namespace = abandon_take_ref (namespace);
-  a->task = abandon_take_ref (task);
+  relay_take_pair (namespace, task, &a->namespace, &a->task);
   a->pid_sub = 0;
   a->arr = NULL;
   a->n = 0;
@@ -403,35 +386,34 @@ S_proc_getsessionpids (struct proc *callerp,
     {
       /* Relay it (abandon-bounded first leg; translate after it
 	 is already bounded).  Helper re-acquires global_lock. */
-      error_t err;
+      error_t err = 0;
       pid_t *relay_arr = NULL;
       mach_msg_type_number_t relay_n = 0;
 
       struct timespec chain_deadline;
       relay_deadline_init (&chain_deadline);
-      pthread_mutex_unlock (&global_lock);
-      err = relay_pidarray (p->p_task_namespace, p->p_task,
-			    PA_SESSIONPIDS, &relay_arr, &relay_n, &chain_deadline);
-      if (! err)
-	{
-	  pthread_mutex_unlock (&global_lock);
-	  err = namespace_translate_pids (p->p_task_namespace,
-					  relay_arr, relay_n, &chain_deadline);
-	}
-      if (! err)
-	{
-	  *pids = relay_arr;
-	  *npidsp = relay_n;
-	  return 0;
-	}
-      if (relay_arr)
-	vm_deallocate (mach_task_self (), (vm_address_t) relay_arr,
-		       relay_n * sizeof (pid_t));
+      RELAY_CALL (err,
+		  (relay_pidarray (p->p_task_namespace, p->p_task,
+				   PA_SESSIONPIDS, &relay_arr, &relay_n,
+				   &chain_deadline),
+		   err = err ? err
+		     : (pthread_mutex_unlock (&global_lock),
+			namespace_translate_pids (p->p_task_namespace,
+						  relay_arr, relay_n,
+						  &chain_deadline))),
+		  { *pids = relay_arr;
+		    *npidsp = relay_n;
+		    return 0; },
+		  ,
+		  if (relay_arr)
+		    vm_deallocate (mach_task_self (),
+				   (vm_address_t) relay_arr,
+				   relay_n * sizeof (pid_t)););
 
       /* Fallback (global_lock held; caller buffer untouched).  */
     }
 
-  s = session_find (sid);
+  s = session_find (sid);;
   if (!s)
     return ESRCH;
 
@@ -481,35 +463,34 @@ S_proc_getsessionpgids (struct proc *callerp,
   if (namespace_is_subprocess (p))
     {
       /* Relay it (abandon-bounded first leg; see getsessionpids). */
-      error_t err;
+      error_t err = 0;
       pid_t *relay_arr = NULL;
       mach_msg_type_number_t relay_n = 0;
 
       struct timespec chain_deadline;
       relay_deadline_init (&chain_deadline);
-      pthread_mutex_unlock (&global_lock);
-      err = relay_pidarray (p->p_task_namespace, p->p_task,
-			    PA_SESSIONPGIDS, &relay_arr, &relay_n, &chain_deadline);
-      if (! err)
-	{
-	  pthread_mutex_unlock (&global_lock);
-	  err = namespace_translate_pids (p->p_task_namespace,
-					  relay_arr, relay_n, &chain_deadline);
-	}
-      if (! err)
-	{
-	  *pgids = relay_arr;
-	  *npgidsp = relay_n;
-	  return 0;
-	}
-      if (relay_arr)
-	vm_deallocate (mach_task_self (), (vm_address_t) relay_arr,
-		       relay_n * sizeof (pid_t));
+      RELAY_CALL (err,
+		  (relay_pidarray (p->p_task_namespace, p->p_task,
+				   PA_SESSIONPGIDS, &relay_arr, &relay_n,
+				   &chain_deadline),
+		   err = err ? err
+		     : (pthread_mutex_unlock (&global_lock),
+			namespace_translate_pids (p->p_task_namespace,
+						  relay_arr, relay_n,
+						  &chain_deadline))),
+		  { *pgids = relay_arr;
+		    *npgidsp = relay_n;
+		    return 0; },
+		  ,
+		  if (relay_arr)
+		    vm_deallocate (mach_task_self (),
+				   (vm_address_t) relay_arr,
+				   relay_n * sizeof (pid_t)););
 
       /* Fallback (global_lock held; caller buffer untouched).  */
     }
 
-  s = session_find (sid);
+  s = session_find (sid);;
   if (!s)
     return ESRCH;
   count = 0;
@@ -553,30 +534,29 @@ S_proc_getpgrppids (struct proc *callerp,
   if (namespace_is_subprocess (p))
     {
       /* Relay it (abandon-bounded first leg; see getsessionpids). */
-      error_t err;
+      error_t err = 0;
       pid_t *relay_arr = NULL;
       mach_msg_type_number_t relay_n = 0;
 
       struct timespec chain_deadline;
       relay_deadline_init (&chain_deadline);
-      pthread_mutex_unlock (&global_lock);
-      err = relay_pidarray (p->p_task_namespace, p->p_task,
-			    PA_PGRPPIDS, &relay_arr, &relay_n, &chain_deadline);
-      if (! err)
-	{
-	  pthread_mutex_unlock (&global_lock);
-	  err = namespace_translate_pids (p->p_task_namespace,
-					  relay_arr, relay_n, &chain_deadline);
-	}
-      if (! err)
-	{
-	  *pids = relay_arr;
-	  *npidsp = relay_n;
-	  return 0;
-	}
-      if (relay_arr)
-	vm_deallocate (mach_task_self (), (vm_address_t) relay_arr,
-		       relay_n * sizeof (pid_t));
+      RELAY_CALL (err,
+		  (relay_pidarray (p->p_task_namespace, p->p_task,
+				   PA_PGRPPIDS, &relay_arr, &relay_n,
+				   &chain_deadline),
+		   err = err ? err
+		     : (pthread_mutex_unlock (&global_lock),
+			namespace_translate_pids (p->p_task_namespace,
+						  relay_arr, relay_n,
+						  &chain_deadline))),
+		  { *pids = relay_arr;
+		    *npidsp = relay_n;
+		    return 0; },
+		  ,
+		  if (relay_arr)
+		    vm_deallocate (mach_task_self (),
+				   (vm_address_t) relay_arr,
+				   relay_n * sizeof (pid_t)););
 
       /* Fallback (global_lock held; caller buffer untouched).  */
     }
@@ -585,7 +565,7 @@ S_proc_getpgrppids (struct proc *callerp,
     pg = callerp->p_pgrp;
   else
     {
-      pg = pgrp_find (pgid);
+      pg = pgrp_find (pgid);;
       if (!pg)
 	return ESRCH;
     }

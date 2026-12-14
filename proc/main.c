@@ -137,7 +137,7 @@ relay_slot_release (void *arg)
 {
   /* Runs at thread exit (pthread key destructor).  The exiting
      thread must have closed all its brackets (workers end their
-     bracket inside RELAY_RPC before cleanup; pool threads never
+     bracket inside RELAY_BRACKET before cleanup; pool threads never
      exit), so depth is 0 here; if that invariant ever breaks,
      leak the slot rather than hand a live bracket to the next
      claimant. */

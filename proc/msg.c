@@ -160,9 +160,9 @@ getmsgport_body (void *argp, struct relay_waiter *w)
   error_t err;
 
   /* One bracket for the whole chain: task2pid then getmsgport. */
-  RELAY_RPC (a->namespace, err,
-	     err = relay_task_then_leg (a->namespace, a->task,
-					getmsgport_leg, a, &a->pid_sub));
+  RELAY_BRACKET (a->namespace, err,
+		 { err = relay_task_then_leg (a->namespace, a->task,
+					      getmsgport_leg, a, &a->pid_sub); });
   w->err = err;
 }
 
@@ -180,8 +180,7 @@ getmsgport_cleanup (void *argp)
   struct getmsgport_arg *a = argp;
   if (MACH_PORT_VALID (a->msgport))
     mach_port_deallocate (mach_task_self (), a->msgport);
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
+  relay_drop_pair (a->namespace, a->task);
 }
 
 /* Bounded getmsgport relay.  Enters unlocked, returns with
@@ -197,8 +196,7 @@ relay_getmsgport (mach_port_t namespace, mach_port_t task,
 
   if (!a)
     a = &stack_a;
-  a->namespace = abandon_take_ref (namespace);
-  a->task = abandon_take_ref (task);
+  relay_take_pair (namespace, task, &a->namespace, &a->task);
   a->pid_sub = 0;
   a->msgport = MACH_PORT_NULL;
   a->msgport_out = msgport_out;
@@ -236,26 +234,16 @@ S_proc_getmsgport (struct proc *callerp,
       mach_port_t relay_msgport = MACH_PORT_NULL;
       error_t rerr;
 
-      /* Release global lock while talking to the other proc server.  */
-      pthread_mutex_unlock (&global_lock);
-
-      rerr = relay_getmsgport (p->p_task_namespace, p->p_task,
-			       &relay_msgport);
+      RELAY_CALL (rerr, relay_getmsgport (p->p_task_namespace,
+					  p->p_task, &relay_msgport),
+		  { *msgport = relay_msgport;
+		    *msgport_type = MACH_MSG_TYPE_MOVE_SEND;
+		    return 0; },
+		  p = pid_find_allow_zombie (pid),
+		  if (MACH_PORT_VALID (relay_msgport))
+		    mach_port_deallocate (mach_task_self (),
+					  relay_msgport););;
       err = rerr;
-
-      if (! err)
-	{
-	  *msgport = relay_msgport;
-	  *msgport_type = MACH_MSG_TYPE_MOVE_SEND;
-	  return 0;
-	}
-      if (MACH_PORT_VALID (relay_msgport))
-	mach_port_deallocate (mach_task_self (), relay_msgport);
-
-      /* Fallback record revalidated under the re-acquired
-         global_lock (see the task2proc fallback: the exit
-         path may have freed it during the relay). */
-      p = pid_find_allow_zombie (pid);
     }
 
   /* Bound the wait loop below so a process that never dies after its

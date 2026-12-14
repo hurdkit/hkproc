@@ -219,20 +219,6 @@ void boot_setsid (struct proc *);
    one wedged inner server.  5 s is far beyond a healthy relay. */
 #define RELAY_TIMEOUT_SECS 5
 
-/* Run BODY against NAMESPACE with a watchdog bracket.  BODY must
-   be a comma expression whose last term assigns ERRSYM, guarding
-   each dependent RPC on the previous error.  Brackets are
-   per-thread (see main.c); past RELAY_MAX_DEPTH (or with no slot)
-   they run unbounded.  The watchdog interrupts each bracket once;
-   that is best-effort, so callers needing a guarantee abandon
-   separately (namespace_translate_pids). */
-#define RELAY_RPC(NAMESPACE, ERRSYM, BODY)				\
-  do {									\
-    bool relay_pushed = relay_begin (NAMESPACE);			\
-    BODY;								\
-    ERRSYM = relay_end (relay_pushed, ERRSYM);				\
-  } while (0)
-
 /* Open a relay bracket on PORT (retain +1).  Returns true iff a
    level was pushed; false on slot exhaustion or depth overflow
    (bracket then runs unbounded and relay_end is a no-op).  The
@@ -247,6 +233,39 @@ bool relay_begin (mach_port_t port);
    unchanged.  A plain EINTR from the client's own signals is
    never reclassified (signalled flag, not the clock, decides). */
 error_t relay_end (bool pushed, error_t err);
+
+/* Run statements against NAMESPACE with a watchdog bracket.
+   Prefer the statement form: plain C statements with explicit
+   error checks, bracketed by RELAY_BEGIN/RELAY_END.  The guard
+   struct makes begin/end pairing structural (no comma-expression
+   bodies, whose error-guarding was by convention only and broke
+   twice: procinfo fixups and the translate loop both continued
+   into unwatched RPCs after the one-shot interrupt).  Brackets
+   are per-thread (see main.c); past RELAY_MAX_DEPTH (or with no
+   slot) they run unbounded.  The watchdog interrupts each bracket
+   once; that is best-effort, so callers needing a guarantee
+   abandon separately (namespace_translate_pids). */
+struct relay_bracket
+{
+  bool pushed;
+};
+static inline struct relay_bracket
+relay_bracket_open (mach_port_t namespace)
+{
+  struct relay_bracket b = { relay_begin (namespace) };
+  return b;
+}
+static inline error_t
+relay_bracket_close (struct relay_bracket *b, error_t err)
+{
+  return relay_end (b->pushed, err);
+}
+#define RELAY_BRACKET(NAMESPACE, ERRVAR, STMTS)				\
+  do {									\
+    struct relay_bracket relay_b = relay_bracket_open (NAMESPACE);	\
+    STMTS;								\
+    ERRVAR = relay_bracket_close (&relay_b, ERRVAR);			\
+  } while (0)
 
 int namespace_is_subprocess (struct proc *p);
 error_t namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
@@ -317,7 +336,7 @@ void relay_worker_finish (struct relay_waiter *w);
    says the driver may free it after CLEANUP (pool path, inline
    path, and cooldown-refusal path all run CLEANUP exactly once;
    a stack ARG is used only inline, never submitted).
-   BODY runs its relay RPCs bracketed by RELAY_RPC and must NOT
+   BODY runs its relay RPCs bracketed by RELAY_BRACKET and must NOT
    free results itself.  ADOPT, when non-NULL, runs under w->lock
    on the done path to copy results out of ARG (zeroing them
    there so CLEANUP cannot double-free).  On abandon the body
@@ -510,6 +529,27 @@ abandon_take_ref (mach_port_t port)
   return MACH_PORT_NULL;
 }
 
+/* Take the standard (namespace, task) ref pair for a relay arg.
+   No partial-failure state: abandon_take_ref maps failure to
+   NULL (fail-fast dead name), never NULLs one without the other
+   being droppable by cleanup.  cleanup functions deallocate
+   both unconditionally (NULL-safe). */
+static inline void
+relay_take_pair (mach_port_t namespace, mach_port_t task,
+		 mach_port_t *ns_out, mach_port_t *task_out)
+{
+  *ns_out = abandon_take_ref (namespace);
+  *task_out = abandon_take_ref (task);
+}
+
+/* Drop a taken ref pair (used by every *_cleanup). */
+static inline void
+relay_drop_pair (mach_port_t namespace, mach_port_t task)
+{
+  mach_port_deallocate (mach_task_self (), namespace);
+  mach_port_deallocate (mach_task_self (), task);
+}
+
 /* Legacy true-to-pool-thread entry used by relay_send_bounded
    (mgt.c), whose waiter protocol differs (one-way send, timeout
    returns success).  New relay legs use relay_abandon_run. */
@@ -562,6 +602,28 @@ proc_ref_revalidate (struct proc_ref *r, mach_port_t task)
   struct proc *live = task_find_allow_zombie (task);
   return (live && live == r->p) ? live : NULL;
 }
+
+/* Unlock → relay CALL → relock → revalidate-or-fallback, for the
+   S_proc_* handlers.  CALL is relay_<x>(...) which re-acquires
+   global_lock and returns error_t in ERRVAR.  On success the
+   handler body (SUCC) runs under the held lock.  On failure
+   RECORD is refreshed by REVALIDATE (usually a pid/task re-find;
+   must assign RECORD and may return via FALLBACK_NORECORD).  The
+   macro owns the unlock/relock pairing so a handler cannot
+   forget to relock or revalidate.  FALLBACK is the handler's
+   local-fallback tail (runs under lock, RECORD refreshed).
+   REVALIDATE runs only on failure; success exits via SUCC. */
+#define RELAY_CALL(ERRVAR, CALL, SUCC, REVALIDATE, FALLBACK)		\
+  do {									\
+    error_t relay_err_;							\
+    pthread_mutex_unlock (&global_lock);				\
+    relay_err_ = (CALL);						\
+    ERRVAR = relay_err_;						\
+    if (!relay_err_)							\
+      { SUCC; }								\
+    REVALIDATE;								\
+    FALLBACK;								\
+  } while (0)
 
 void process_has_exited (struct proc *);
 void alert_parent (struct proc *);

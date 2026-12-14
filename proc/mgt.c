@@ -1552,11 +1552,12 @@ translate_worker (void *argp)
      the one-shot watchdog interrupt is spent, and continuing into
      the next pid2task would block unwatched (all remaining slots
      stay NULL and map to -1 by the waiter). */
-  RELAY_RPC (a->namespace, err,
-	     ({ for (i = 0; i < a->len && !err; i++)
-		  err = proc_pid2task (a->namespace, a->sub_pids[i],
-				       &a->tasks[i]);
-		err; }));
+  RELAY_BRACKET (a->namespace, err,
+		 {
+		   for (i = 0; i < a->len && !err; i++)
+		     err = proc_pid2task (a->namespace, a->sub_pids[i],
+					  &a->tasks[i]);
+		 });
   a->err = err;
   a->w.err = err;
 
@@ -1630,11 +1631,12 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
       size_t i;
       error_t werr = 0;
 
-      RELAY_RPC (namespace, werr,
-		 ({ for (i = 0; i < pids_len && !werr; i++)
-		      werr = proc_pid2task (namespace, pids[i],
-					    &a->tasks[i]);
-		    werr; }));
+      RELAY_BRACKET (namespace, werr,
+		     {
+		       for (i = 0; i < pids_len && !werr; i++)
+			 werr = proc_pid2task (namespace, pids[i],
+					       &a->tasks[i]);
+		     });
       a->err = werr;
       relay_cooldown_resolve_result (namespace, werr);
     }
