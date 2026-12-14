@@ -56,15 +56,20 @@ TARGET = $(BUILD_DIR)/proc
 
 all: $(TARGET)
 
-# Host test for the pure relay-cooldown verdicts.  The .inc snippet
-# is regenerated from proc/main.c on every run so the test always
-# exercises the production predicates, never a hand copy.
-test: tests/cooldown-pure.inc
+# Host tests for the pure relay predicates.  The .inc snippets
+# are regenerated from production sources on every run so the
+# tests always exercise production logic, never hand copies.
+test: tests/cooldown-pure.inc tests/waiter-pure.inc
 	$(HOSTCC) $(HOSTCFLAGS) -Itests -o build/test-cooldown tests/test-cooldown.c
 	./build/test-cooldown
+	$(HOSTCC) $(HOSTCFLAGS) -Itests -o build/test-waiter tests/test-waiter.c
+	./build/test-waiter
 
 tests/cooldown-pure.inc: proc/main.c
 	python3 -c "import re;s=open('proc/main.c').read();f=lambda n:re.search(r'\n(?:bool|void)\n'+n+r' \(.*?\{.*?\n\}\n',s,re.S).group(0).strip('\n');open('tests/cooldown-pure.inc','w').write(f('relay_cooldown_admit')+'\n\n'+f('relay_cooldown_resolve')+'\n')"
+
+tests/waiter-pure.inc: proc/proc.h
+	python3 -c "import re;s=open('proc/proc.h').read();m=re.search(r'static inline enum relay_wait_verdict.*?^}',s,re.S|re.M);assert m;open('tests/waiter-pure.inc','w').write('enum relay_wait_verdict { RELAY_WAIT_CONTINUE, RELAY_WAIT_DONE, RELAY_WAIT_TIMEOUT };\n'+m.group(0).replace('static inline ','')+'\n')"
 
 HOSTCC ?= cc
 HOSTCFLAGS ?= -O2 -g -Wall -Wextra

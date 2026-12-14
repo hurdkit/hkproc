@@ -268,7 +268,16 @@ struct proc *namespace_find_root (struct proc *);
    relay RPCs and stores its verdict in w->err; the trampoline
    then publishes via relay_worker_finish, the waiter copies
    results under w->lock and drops refs to zero, and the
-   trampoline runs CLEANUP and frees the job + ARG. */
+   trampoline runs CLEANUP and frees the job + ARG.
+
+   Wait protocol (the ONLY legal sequence, enforced by
+   relay_waiter_try_abandon below):
+     worker:  relay_waiter_publish   (done=1, signal; waits refs==0)
+     waiter:  relay_waiter_wait_done (with lock held; returns
+              WAIT_DONE holding the lock, or WAIT_TIMEOUT with
+              refs already dropped to 0 and lock held)
+   Callers must not hand-roll done/refs/cond edits: every past
+   ownership bug in this file was a site doing exactly that. */
 struct relay_waiter
 {
   int done;
@@ -277,6 +286,23 @@ struct relay_waiter
   pthread_mutex_t lock;
   error_t err;
 };
+
+/* Pure publish/abandon verdicts (host-testable, see tests/):
+   given the waiter state observed under w->lock, decide the
+   waiter's next step.  WAIT_CONTINUE means keep waiting.
+   WAIT_TIMEOUT means abandon: refs drops to 0 (worker owns the
+   job) and the caller must broadcast under the held lock. */
+enum relay_wait_verdict { RELAY_WAIT_CONTINUE, RELAY_WAIT_DONE,
+			  RELAY_WAIT_TIMEOUT };
+static inline enum relay_wait_verdict
+relay_waiter_verdict (int done, int wait_err)
+{
+  if (done)
+    return RELAY_WAIT_DONE;
+  if (wait_err == ETIMEDOUT)
+    return RELAY_WAIT_TIMEOUT;
+  return RELAY_WAIT_CONTINUE;
+}
 
 void relay_waiter_init (struct relay_waiter *w);
 void relay_waiter_destroy (struct relay_waiter *w);
@@ -433,46 +459,43 @@ void relay_cooldown_note_timeout (mach_port_t namespace);
 void relay_cooldown_resolve_result (mach_port_t namespace, error_t err);
 void relay_cooldown_resolve_success (mach_port_t namespace);
 
-/* Shared abandon-wait tail for every relay_* helper: with LOCK
-   held, wait until *DONE or DEADLINE.  EINTR retries against the
+/* Sole waiter-side wait for every abandon protocol: with LOCK
+   held, wait until DONE or DEADLINE.  EINTR retries against the
    same absolute deadline, so only a real timeout abandons (never
-   a bare wakeup with the worker mid-RPC).  On timeout, drop *REFS
-   and broadcast so the worker owns cleanup on return.  Returns
-   true with LOCK held when done (caller copies under it), false
-   on abandon. */
+   a bare wakeup with the worker mid-RPC).  The verdict comes
+   from relay_waiter_verdict so the pure logic is host-tested.
+   On timeout, drop REFS and broadcast so the worker owns the
+   job.  Returns true with LOCK held when done (caller copies
+   under it and must drop refs before unlocking), false on
+   abandon with LOCK still held. */
 static inline bool
-abandon_wait (int *done, int *refs, pthread_cond_t *finished,
-	      pthread_mutex_t *lock, const struct timespec *deadline)
+relay_waiter_wait_done (int *done, int *refs, pthread_cond_t *finished,
+			pthread_mutex_t *lock,
+			const struct timespec *deadline)
 {
-  error_t err = 0;
-  while (!*done)
+  for (;;)
     {
+      enum relay_wait_verdict v =
+	relay_waiter_verdict (*done, 0);
+      int err;
+
+      if (v == RELAY_WAIT_DONE)
+	return true;
       err = pthread_cond_timedwait (finished, lock, deadline);
-      if (!*done && err == ETIMEDOUT)
+      v = relay_waiter_verdict (*done, err);
+      if (v == RELAY_WAIT_DONE)
+	return true;
+      if (v == RELAY_WAIT_TIMEOUT)
 	{
 	  *refs = 0;
 	  pthread_cond_broadcast (finished);
 	  return false;
 	}
     }
-  return true;
 }
 
-/* Worker-side publish tail shared by every abandon worker: mark
-   done, wake the waiter, then wait until it copies results or
-   abandons (refs drops to 0 under LOCK).  Returns with the arg
-   exclusively ours to clean up.  The mirror of abandon_wait. */
-static inline void
-abandon_worker_finish (int *done, int *refs, pthread_cond_t *finished,
-		       pthread_mutex_t *lock)
-{
-  pthread_mutex_lock (lock);
-  *done = 1;
-  pthread_cond_signal (finished);
-  while (*refs > 0)
-    pthread_cond_wait (finished, lock);
-  pthread_mutex_unlock (lock);
-}
+/* (Worker publish lives in relay_worker_finish, mgt.c: the
+   single mirror of relay_waiter_wait_done above.) */
 
 /* Take the worker's own +1 on PORT, or return MACH_PORT_NULL.
    Failure means the name is already dead here (exit path dropped
@@ -497,6 +520,49 @@ abandon_spawn (void *(*worker) (void *), void *arg, pthread_t *out_worker)
   extern bool relay_pool_submit (void *(*fn) (void *), void *arg);
   return relay_pool_submit (worker, arg);
 }
+/* Payload-ref guard for unlock-around-wait sites: hold a strong
+   ref on a proc record across a drop of global_lock, revalidate
+   by pointer identity + hash membership on relock, release
+   exactly once.  Pattern:
+     struct proc_ref r = proc_ref_take (p);
+     unlock; ...wait...; lock;
+     p = proc_ref_revalidate (&r, task);   // may be NULL/dead
+     proc_ref_release (&r);
+   Revalidation is zombie-aware (task_find_allow_zombie): a
+   record that completed exit is NULL, a zombie is returned dead
+   so callers can still deliver its deferred alert.  The ref
+   guarantees a same-pointer hit is the same record. */
+struct proc_ref
+{
+  struct proc *p;
+};
+static inline struct proc_ref
+proc_ref_take (struct proc *p)
+{
+  struct proc_ref r = { p };
+  if (p)
+    ports_port_ref (p);
+  return r;
+}
+static inline void
+proc_ref_release (struct proc_ref *r)
+{
+  if (r->p)
+    {
+      ports_port_deref (r->p);
+      r->p = NULL;
+    }
+}
+/* Revalidate after relock: returns the live-or-zombie record for
+   TASK iff it is still the took record, else NULL. */
+struct proc *task_find_allow_zombie (task_t task);
+static inline struct proc *
+proc_ref_revalidate (struct proc_ref *r, mach_port_t task)
+{
+  struct proc *live = task_find_allow_zombie (task);
+  return (live && live == r->p) ? live : NULL;
+}
+
 void process_has_exited (struct proc *);
 void alert_parent (struct proc *);
 void alert_parent_if_pending (struct proc *);
