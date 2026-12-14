@@ -181,11 +181,6 @@ getsid_body (void *argp, struct relay_waiter *w)
 	     err = relay_task_then_leg (a->namespace, a->task,
 					getsid_leg, a, &a->pid_sub));
   w->err = err;
-
-  relay_worker_finish (w);
-
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 static void
@@ -193,6 +188,14 @@ getsid_adopt (void *argp)
 {
   struct getsid_arg *a = argp;
   *a->sid_out = a->sid_sub;
+}
+
+static void
+getsid_cleanup (void *argp)
+{
+  struct getsid_arg *a = argp;
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 /* Bounded first leg of the getsid relay.  Enters with global_lock
@@ -205,20 +208,22 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
 		       pid_t *sid_out,
 		       const struct timespec *shared_deadline)
 {
-  struct getsid_arg a;
-  struct relay_waiter w;
+  struct getsid_arg *a = malloc (sizeof *a);
+  struct getsid_arg stack_a;
+  bool heap = a != NULL;
   error_t err;
 
-  relay_waiter_init (&w);
-  a.namespace = abandon_take_ref (namespace);
-  a.task = abandon_take_ref (task);
-  a.pid_sub = 0;
-  a.sid_sub = 0;
-  a.sid_out = sid_out;
+  if (!a)
+    a = &stack_a;
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->pid_sub = 0;
+  a->sid_sub = 0;
+  a->sid_out = sid_out;
 
-  err = relay_abandon_run (namespace, getsid_body, &a, &w,
-			   getsid_adopt, shared_deadline);
-  relay_waiter_destroy (&w);
+  err = relay_abandon_run (namespace, getsid_body, a, heap,
+			   getsid_adopt, getsid_cleanup,
+			   shared_deadline);
   return err;
 }
 
@@ -321,14 +326,6 @@ pidarray_body (void *argp, struct relay_waiter *w)
 	     err = relay_task_then_leg (a->namespace, a->task,
 					pidarray_leg, a, &a->pid_sub));
   w->err = err;
-
-  relay_worker_finish (w);
-
-  if (a->arr)
-    vm_deallocate (mach_task_self (), (vm_address_t) a->arr,
-		   a->n * sizeof (pid_t));
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 static void
@@ -339,6 +336,17 @@ pidarray_adopt (void *argp)
   *a->n_out = a->n;
   a->arr = NULL;
   a->n = 0;
+}
+
+static void
+pidarray_cleanup (void *argp)
+{
+  struct pidarray_arg *a = argp;
+  if (a->arr)
+    vm_deallocate (mach_task_self (), (vm_address_t) a->arr,
+		   a->n * sizeof (pid_t));
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 /* Bounded first leg of a pid-array relay.  Enters with global_lock
@@ -352,26 +360,25 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
 		pid_t **arr_out, mach_msg_type_number_t *n_out,
 		const struct timespec *shared_deadline)
 {
-  struct pidarray_arg a;
-  struct relay_waiter w;
+  struct pidarray_arg *a = malloc (sizeof *a);
+  struct pidarray_arg stack_a;
+  bool heap = a != NULL;
   error_t err;
 
-  relay_waiter_init (&w);
-  a.namespace = abandon_take_ref (namespace);
-  a.task = abandon_take_ref (task);
-  a.pid_sub = 0;
-  a.arr = NULL;
-  a.n = 0;
-  a.which = which;
-  a.arr_out = arr_out;
-  a.n_out = n_out;
+  if (!a)
+    a = &stack_a;
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->pid_sub = 0;
+  a->arr = NULL;
+  a->n = 0;
+  a->which = which;
+  a->arr_out = arr_out;
+  a->n_out = n_out;
 
-  err = relay_abandon_run (namespace, pidarray_body, &a, &w,
-			   pidarray_adopt, shared_deadline);
-  if (err && w.ran_inline && a.arr)
-    vm_deallocate (mach_task_self (), (vm_address_t) a.arr,
-		   a.n * sizeof (pid_t));
-  relay_waiter_destroy (&w);
+  err = relay_abandon_run (namespace, pidarray_body, a, heap,
+			   pidarray_adopt, pidarray_cleanup,
+			   shared_deadline);
   return err;
 }
 

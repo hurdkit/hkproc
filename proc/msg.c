@@ -164,13 +164,6 @@ getmsgport_body (void *argp, struct relay_waiter *w)
 	     err = relay_task_then_leg (a->namespace, a->task,
 					getmsgport_leg, a, &a->pid_sub));
   w->err = err;
-
-  relay_worker_finish (w);
-
-  if (MACH_PORT_VALID (a->msgport))
-    mach_port_deallocate (mach_task_self (), a->msgport);
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 static void
@@ -181,26 +174,37 @@ getmsgport_adopt (void *argp)
   a->msgport = MACH_PORT_NULL;
 }
 
+static void
+getmsgport_cleanup (void *argp)
+{
+  struct getmsgport_arg *a = argp;
+  if (MACH_PORT_VALID (a->msgport))
+    mach_port_deallocate (mach_task_self (), a->msgport);
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
+}
+
 /* Bounded getmsgport relay.  Enters unlocked, returns with
    global_lock held.  On success *msgport_out is ours. */
 static error_t
 relay_getmsgport (mach_port_t namespace, mach_port_t task,
 		  mach_port_t *msgport_out)
 {
-  struct getmsgport_arg a;
-  struct relay_waiter w;
+  struct getmsgport_arg *a = malloc (sizeof *a);
+  struct getmsgport_arg stack_a;
+  bool heap = a != NULL;
   error_t err;
 
-  relay_waiter_init (&w);
-  a.namespace = abandon_take_ref (namespace);
-  a.task = abandon_take_ref (task);
-  a.pid_sub = 0;
-  a.msgport = MACH_PORT_NULL;
-  a.msgport_out = msgport_out;
+  if (!a)
+    a = &stack_a;
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->pid_sub = 0;
+  a->msgport = MACH_PORT_NULL;
+  a->msgport_out = msgport_out;
 
-  err = relay_abandon_run (namespace, getmsgport_body, &a, &w,
-			   getmsgport_adopt, NULL);
-  relay_waiter_destroy (&w);
+  err = relay_abandon_run (namespace, getmsgport_body, a, heap,
+			   getmsgport_adopt, getmsgport_cleanup, NULL);
   return err;
 }
 

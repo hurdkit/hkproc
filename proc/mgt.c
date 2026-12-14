@@ -1200,7 +1200,6 @@ relay_waiter_init (struct relay_waiter *w)
   w->done = 0;
   w->refs = 1;
   w->err = 0;
-  w->ran_inline = 0;
   pthread_cond_init (&w->finished, NULL);
   pthread_mutex_init (&w->lock, NULL);
 }
@@ -1223,38 +1222,31 @@ relay_worker_finish (struct relay_waiter *w)
   pthread_mutex_unlock (&w->lock);
 }
 
-bool
-relay_waiter_wait (struct relay_waiter *w,
-		   const struct timespec *deadline)
-{
-  return abandon_wait (&w->done, &w->refs, &w->finished,
-		       &w->lock, deadline);
-}
-
-void
-relay_waiter_release (struct relay_waiter *w)
-{
-  pthread_mutex_lock (&w->lock);
-  w->refs = 0;
-  pthread_cond_broadcast (&w->finished);
-  pthread_mutex_unlock (&w->lock);
-}
-
-/* Pool-thread trampoline for relay_abandon_run: the body owns ARG
-   outright (it publishes via relay_worker_finish, then frees);
-   the job wrapper is freed by the pool's reap path. */
+/* Pool-thread trampoline: the job owns ARG + waiter outright.
+   BODY only runs RPCs and stores w->err; this trampoline owns
+   publish, CLEANUP, and freeing.  Splitting cleanup out of the
+   bodies is what makes the inline path adopt-safe: adopt runs
+   before CLEANUP on every path. */
 struct relay_run_job
 {
+  struct relay_waiter w;
   relay_body_fn body;
   void *arg;
-  struct relay_waiter *w;
+  bool arg_is_heap;
+  relay_cleanup_fn cleanup;
 };
 
 static void *
 relay_run_thread (void *argp)
 {
   struct relay_run_job *j = argp;
-  j->body (j->arg, j->w);
+  j->body (j->arg, &j->w);
+  relay_worker_finish (&j->w);
+  if (j->cleanup)
+    j->cleanup (j->arg);
+  if (j->arg_is_heap)
+    free (j->arg);
+  relay_waiter_destroy (&j->w);
   free (j);
   return NULL;
 }
@@ -1262,8 +1254,9 @@ relay_run_thread (void *argp)
 error_t
 relay_abandon_run (mach_port_t namespace,
 		   relay_body_fn body, void *arg,
-		   struct relay_waiter *w,
+		   bool arg_is_heap,
 		   relay_adopt_fn adopt,
+		   relay_cleanup_fn cleanup,
 		   const struct timespec *shared_deadline)
 {
   struct relay_run_job *j;
@@ -1271,9 +1264,15 @@ relay_abandon_run (mach_port_t namespace,
   error_t err;
 
   /* Circuit breaker first (see proc.h cooldown): fail fast
-     instead of one abandon per task against a wedged home proc. */
+     instead of one abandon per task against a wedged home proc.
+     CLEANUP runs here too: ARG's taken refs must not leak on the
+     refusal path. */
   if (relay_cooldown_tripped (namespace))
     {
+      if (cleanup)
+	cleanup (arg);
+      if (arg_is_heap)
+	free (arg);
       pthread_mutex_lock (&global_lock);
       return RELAY_COOLDOWN_ERR;
     }
@@ -1281,43 +1280,61 @@ relay_abandon_run (mach_port_t namespace,
   j = malloc (sizeof *j);
   if (j)
     {
+      relay_waiter_init (&j->w);
       j->body = body;
       j->arg = arg;
-      j->w = w;
+      j->arg_is_heap = arg_is_heap;
+      j->cleanup = cleanup;
       if (relay_pool_submit (relay_run_thread, j))
 	{
 	  relay_deadline_pick (shared_deadline, &deadline);
-	  pthread_mutex_lock (&w->lock);
-	  if (!relay_waiter_wait (w, &deadline))
+	  pthread_mutex_lock (&j->w.lock);
+	  if (!abandon_wait (&j->w.done, &j->w.refs, &j->w.finished,
+			     &j->w.lock, &deadline))
 	    {
+	      /* abandon_wait already dropped refs to 0 and
+		 broadcast: the pool thread owns job+ARG now. */
 	      relay_cooldown_note_timeout (namespace);
-	      pthread_mutex_unlock (&w->lock);
+	      pthread_mutex_unlock (&j->w.lock);
 	      pthread_mutex_lock (&global_lock);
 	      return ETIMEDOUT;
 	    }
-	  err = w->err;
+	  err = j->w.err;
 	  relay_cooldown_resolve_result (namespace, err);
 	  if (!err && adopt)
 	    adopt (arg);
-	  relay_waiter_release (w);
-	  pthread_mutex_unlock (&global_lock);
+	  /* Still holding w->lock (abandon_wait contract): drop
+	     refs and broadcast inline; relocking deadlocks. */
+	  j->w.refs = 0;
+	  pthread_cond_broadcast (&j->w.finished);
+	  pthread_mutex_unlock (&j->w.lock);
+	  pthread_mutex_lock (&global_lock);
 	  return err;
 	}
+      relay_waiter_destroy (&j->w);
       free (j);
     }
 
-  /* Inline (no heap, or pool at cap): body runs on this thread
-     with a stack waiter; results are in ARG, which the caller
-     still owns.  The body's relay_worker_finish is a no-op here:
-     refs is preset to 0 so it returns at once.  ADOPT runs the
-     same as on the pool path so callers see one contract. */
-  w->refs = 0;
-  w->ran_inline = 1;
-  body (arg, w);
-  err = w->err;
-  relay_cooldown_resolve_result (namespace, err);
-  if (!err && adopt)
-    adopt (arg);
+  /* Inline (no heap for the job, or pool at cap): body runs on
+     this thread with a stack waiter whose refs is preset to 0.
+     ARG may be heap (helpers pass heap args so submission is
+     possible at all): adopt-then-cleanup order matches the pool
+     path, and a heap ARG is freed here exactly once. */
+  {
+    struct relay_waiter w;
+    relay_waiter_init (&w);
+    w.refs = 0;
+    body (arg, &w);
+    err = w.err;
+    relay_cooldown_resolve_result (namespace, err);
+    if (!err && adopt)
+      adopt (arg);
+    if (cleanup)
+      cleanup (arg);
+    relay_waiter_destroy (&w);
+  }
+  if (arg_is_heap)
+    free (arg);
   pthread_mutex_lock (&global_lock);
   return err;
 }
@@ -1478,6 +1495,7 @@ struct translate_arg
   pid_t *sub_pids;
   task_t *tasks;
   size_t len;
+  error_t err;	/* first pid2task failure (0 = all resolved) */
   int done;
   int refs;
   pthread_cond_t finished;
@@ -1496,12 +1514,16 @@ translate_worker (void *argp)
      instead of one thread per pid.  The watchdog interrupt usually
      cancels the wedged call promptly; the caller's abandonment is
      the backstop for a namespace proc that never processes it
-     (stopped task, wedged forwarder). */
+     (stopped task, wedged forwarder).  Stop at the first error:
+     the one-shot watchdog interrupt is spent, and continuing into
+     the next pid2task would block unwatched (all remaining slots
+     stay NULL and map to -1 by the waiter). */
   RELAY_RPC (a->namespace, err,
-	     ({ for (i = 0; i < a->len; i++)
+	     ({ for (i = 0; i < a->len && !err; i++)
 		  err = proc_pid2task (a->namespace, a->sub_pids[i],
 				       &a->tasks[i]);
-		err = 0; }));
+		err; }));
+  a->err = err;
 
   abandon_worker_finish (&a->done, &a->refs,
   			 &a->finished, &a->lock);
@@ -1535,6 +1557,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
   struct translate_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
+  error_t err;
 
   if (a == NULL)
     {
@@ -1558,6 +1581,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
      instead of RPCing to a recycled name. */
   a->namespace = abandon_take_ref (namespace);
   a->len = pids_len;
+  a->err = 0;
   a->done = 0;
   a->refs = 1;
   pthread_cond_init (&a->finished, NULL);
@@ -1571,20 +1595,21 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
     {
       /* At cap or spawn failure: fall back to running inline
 	 (interrupt-bounded only, as before abandonment existed)
-	 rather than failing the call. */
+	 rather than failing the call.  Stop at the first error for
+	 the same one-shot-interrupt reason as the worker. */
       size_t i;
       error_t werr = 0;
 
       RELAY_RPC (namespace, werr,
-		 ({ for (i = 0; i < pids_len; i++)
+		 ({ for (i = 0; i < pids_len && !werr; i++)
 		      werr = proc_pid2task (namespace, pids[i],
 					    &a->tasks[i]);
-		    werr = 0; }));
+		    werr; }));
+      a->err = werr;
       relay_cooldown_resolve_result (namespace, werr);
     }
   else
     {
-    
       /* Bound the wait just past the watchdog's first interrupt
 	 (RELAY_TIMEOUT_SECS), so the common case still completes
 	 through the interrupt path with results in hand. */
@@ -1598,8 +1623,8 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
 	{
 	  /* Abandon: the worker owns the arg from here; it releases
 	     any rights it eventually obtains (including the namespace
-	     ref) and drops the cap count.  Report a timeout so
-	     callers take their fallback path. */
+	     ref).  Report a timeout so callers take their fallback
+	     path. */
 	  relay_cooldown_note_timeout (namespace);
 	  pthread_mutex_unlock (&a->lock);
 	  pthread_mutex_lock (&global_lock);
@@ -1607,9 +1632,13 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
 	}
       /* Done: results are ours to copy while refs still pins the
 	 arg; zero each consumed slot so the worker's cleanup does
-	 not deallocate a second time. */
+	 not deallocate a second time.  a->err carries the first
+	 pid2task failure (ETIMEDOUT when the watchdog fired): the
+	 shared tail below maps the resolved prefix, fills the rest
+	 with -1, and returns a->err==ETIMEDOUT so chained callers
+	 take their fallback instead of trusting a partial batch. */
       pthread_mutex_unlock (&a->lock);
-      relay_cooldown_resolve_success (namespace);
+      relay_cooldown_resolve_result (namespace, a->err);
     }
 
   pthread_mutex_lock (&global_lock);
@@ -1628,6 +1657,9 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
       else
 	pids[i] = (pid_t) -1;
   }
+  /* Capture before release: a spawned worker frees a as soon as
+     it observes refs==0 below. */
+  err = a->err;
 
   /* Release the waiter's ref; a spawned worker frees the arg once
      it observes refs==0 (after done, it is only waiting for this). */
@@ -1648,7 +1680,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
       pthread_mutex_destroy (&a->lock);
       free (a);
     }
-  return 0;
+  return err == ETIMEDOUT ? ETIMEDOUT : 0;
 }
 
 /* Find the creator of the task namespace that P is in.  */
@@ -2392,12 +2424,28 @@ S_mach_notify_new_task (struct port_info *notify,
 		}
 	    }
 	  /* Bound the send: a wedged namespace forwarder would
-	     otherwise block this demuxer thread (and, under
-	     global_lock, the whole namespace) forever.  The send
-	     runs on a detached thread; on timeout it is abandoned
-	     with its rights, and the loop's retry/drop logic takes
-	     the synthetic error.  */
-	  err = relay_send_bounded (childp->p_task_namespace, task, parent);
+	     otherwise block this demuxer thread forever.  The send
+	     runs on a pool thread; on timeout it is abandoned with
+	     its rights, and the loop's retry/drop logic takes the
+	     synthetic error.  global_lock is dropped around the wait
+	     (up to RELAY_TIMEOUT_SECS per attempt): the namespace
+	     port stays valid via the sender's own +1, and childp is
+	     revalidated before any further use on return. */
+	  {
+	    mach_port_t ns = childp->p_task_namespace;
+	    pthread_mutex_unlock (&global_lock);
+	    err = relay_send_bounded (ns, task, parent);
+	    pthread_mutex_lock (&global_lock);
+	    childp = task_find_nocreate (task);
+	    if (!childp)
+	      {
+		/* Record died during the send (exit path owns
+		   teardown; the notification may already have
+		   landed via the sender thread).  TASK/PARENT
+		   rights are the demuxer's to consume on return. */
+		return 0;
+	      }
+	  }
 	  if (!err)
 	    return 0;
 	  if (!relay_dest_dead (err))

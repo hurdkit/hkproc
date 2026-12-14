@@ -123,7 +123,6 @@ S_proc_task2pid (struct proc *callerp,
    +1 here is ours only: callers keep their own ownership. */
 struct task2proc_arg
 {
-  struct relay_waiter w;
   mach_port_t namespace;
   mach_port_t task;
   mach_port_t outproc;
@@ -139,13 +138,6 @@ task2proc_body (void *argp, struct relay_waiter *w)
   RELAY_RPC (a->namespace, err,
 	     err = proc_task2proc (a->namespace, a->task, &a->outproc));
   w->err = err;
-
-  relay_worker_finish (w);
-
-  if (MACH_PORT_VALID (a->outproc))
-    mach_port_deallocate (mach_task_self (), a->outproc);
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 static void
@@ -156,6 +148,16 @@ task2proc_adopt (void *argp)
   a->outproc = MACH_PORT_NULL;
 }
 
+static void
+task2proc_cleanup (void *argp)
+{
+  struct task2proc_arg *a = argp;
+  if (MACH_PORT_VALID (a->outproc))
+    mach_port_deallocate (mach_task_self (), a->outproc);
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
+}
+
 /* One bounded proc_task2proc relay.  Enters with global_lock
    released, returns with it held on every path.  On success
    *outproc_out owns the relayed send right (MOVE_SEND semantics
@@ -164,19 +166,20 @@ static error_t
 relay_task2proc (mach_port_t namespace, mach_port_t task,
 		 mach_port_t *outproc_out)
 {
-  struct task2proc_arg a;
-  struct relay_waiter w;
+  struct task2proc_arg *a = malloc (sizeof *a);
+  struct task2proc_arg stack_a;
+  bool heap = a != NULL;
   error_t err;
 
-  relay_waiter_init (&w);
-  a.namespace = abandon_take_ref (namespace);
-  a.task = abandon_take_ref (task);
-  a.outproc = MACH_PORT_NULL;
-  a.outproc_out = outproc_out;
+  if (!a)
+    a = &stack_a;
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->outproc = MACH_PORT_NULL;
+  a->outproc_out = outproc_out;
 
-  err = relay_abandon_run (namespace, task2proc_body, &a, &w,
-			   task2proc_adopt, NULL);
-  relay_waiter_destroy (&w);
+  err = relay_abandon_run (namespace, task2proc_body, a, heap,
+			   task2proc_adopt, task2proc_cleanup, NULL);
   return err;
 }
 
@@ -517,13 +520,6 @@ strarray_body (void *argp, struct relay_waiter *w)
 	     err = relay_task_then_leg (a->namespace, a->task,
 					strarray_leg, a, &a->pid_sub));
   w->err = err;
-
-  relay_worker_finish (w);
-
-  if (a->buf)
-    vm_deallocate (mach_task_self (), (vm_address_t) a->buf, a->len);
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 static void
@@ -536,31 +532,40 @@ strarray_adopt (void *argp)
   a->len = 0;
 }
 
+static void
+strarray_cleanup (void *argp)
+{
+  struct strarray_arg *a = argp;
+  if (a->buf)
+    vm_deallocate (mach_task_self (), (vm_address_t) a->buf, a->len);
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
+}
+
 /* Bounded first leg (the whole relay; no translate follows).
    Enters with global_lock released, returns with it LOCKED. */
 static error_t
 relay_strarray (mach_port_t namespace, mach_port_t task, int which,
 		data_t *buf_out, mach_msg_type_number_t *len_out)
 {
-  struct strarray_arg a;
-  struct relay_waiter w;
+  struct strarray_arg *a = malloc (sizeof *a);
+  struct strarray_arg stack_a;
+  bool heap = a != NULL;
   error_t err;
 
-  relay_waiter_init (&w);
-  a.namespace = abandon_take_ref (namespace);
-  a.task = abandon_take_ref (task);
-  a.pid_sub = 0;
-  a.buf = NULL;
-  a.len = 0;
-  a.which = which;
-  a.buf_out = buf_out;
-  a.len_out = len_out;
+  if (!a)
+    a = &stack_a;
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->pid_sub = 0;
+  a->buf = NULL;
+  a->len = 0;
+  a->which = which;
+  a->buf_out = buf_out;
+  a->len_out = len_out;
 
-  err = relay_abandon_run (namespace, strarray_body, &a, &w,
-			   strarray_adopt, NULL);
-  if (err && w.ran_inline && a.buf)
-    vm_deallocate (mach_task_self (), (vm_address_t) a.buf, a.len);
-  relay_waiter_destroy (&w);
+  err = relay_abandon_run (namespace, strarray_body, a, heap,
+			   strarray_adopt, strarray_cleanup, NULL);
   return err;
 }
 
@@ -701,39 +706,27 @@ procinfo_body (void *argp, struct relay_waiter *w)
   /* The pid2task fixups stay inside the bracket: each is a relay
      RPC to the same namespace and could wedge the same way.  A
      cached subpid rejected with ESRCH retries once via
-     relay_task_then_leg. */
+     relay_task_then_leg.  Fixups stop at the first error: the
+     bracket's watchdog interrupt fires once, so continuing into
+     the next pid2task after an EINTR would block unwatched. */
   RELAY_RPC (a->namespace, err,
 	     (err = relay_task_then_leg (a->namespace, a->task,
 					 procinfo_leg, a, &a->pid_sub),
 	      !err && a->piarray
 		&& a->piarraylen * sizeof (int) >= sizeof *pi
 		? (pi = (struct procinfo *) a->piarray,
-		   pi->ppid != a->pid_sub
+		   err = pi->ppid != a->pid_sub
 		     ? proc_pid2task (a->namespace, pi->ppid, &a->t_ppid)
 		     : 0,
-		   proc_pid2task (a->namespace, pi->pgrp, &a->t_pgrp),
-		   proc_pid2task (a->namespace, pi->session, &a->t_session),
-		   proc_pid2task (a->namespace, pi->logincollection,
-				  &a->t_logincollection))
+		   err = err ? err
+		     : proc_pid2task (a->namespace, pi->pgrp, &a->t_pgrp),
+		   err = err ? err
+		     : proc_pid2task (a->namespace, pi->session, &a->t_session),
+		   err = err ? err
+		     : proc_pid2task (a->namespace, pi->logincollection,
+				      &a->t_logincollection))
 		: 0));
   w->err = err;
-
-  relay_worker_finish (w);
-
-  if (MACH_PORT_VALID (a->t_ppid))
-    mach_port_deallocate (mach_task_self (), a->t_ppid);
-  if (MACH_PORT_VALID (a->t_pgrp))
-    mach_port_deallocate (mach_task_self (), a->t_pgrp);
-  if (MACH_PORT_VALID (a->t_session))
-    mach_port_deallocate (mach_task_self (), a->t_session);
-  if (MACH_PORT_VALID (a->t_logincollection))
-    mach_port_deallocate (mach_task_self (), a->t_logincollection);
-  if (a->piarray)
-    munmap ((void *) a->piarray, a->piarraylen * sizeof (int));
-  if (a->waits)
-    munmap ((void *) a->waits, a->waits_len);
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 static void
@@ -755,6 +748,26 @@ procinfo_adopt (void *argp)
     = MACH_PORT_NULL;
 }
 
+static void
+procinfo_cleanup (void *argp)
+{
+  struct procinfo_arg *a = argp;
+  if (MACH_PORT_VALID (a->t_ppid))
+    mach_port_deallocate (mach_task_self (), a->t_ppid);
+  if (MACH_PORT_VALID (a->t_pgrp))
+    mach_port_deallocate (mach_task_self (), a->t_pgrp);
+  if (MACH_PORT_VALID (a->t_session))
+    mach_port_deallocate (mach_task_self (), a->t_session);
+  if (MACH_PORT_VALID (a->t_logincollection))
+    mach_port_deallocate (mach_task_self (), a->t_logincollection);
+  if (a->piarray)
+    munmap ((void *) a->piarray, a->piarraylen * sizeof (int));
+  if (a->waits)
+    munmap ((void *) a->waits, a->waits_len);
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
+}
+
 /* Bounded relay.  Enters with global_lock released, returns with
    it LOCKED on every path.  On success *out owns piarray/waits
    and the four task rights (caller fixups/deallocates them, zero
@@ -767,51 +780,35 @@ relay_procinfo (mach_port_t namespace, mach_port_t task, int *flags_io,
 		task_t *t_ppid_out, task_t *t_pgrp_out,
 		task_t *t_session_out, task_t *t_logincollection_out)
 {
-  struct procinfo_arg a;
-  struct relay_waiter w;
+  struct procinfo_arg *a = malloc (sizeof *a);
+  struct procinfo_arg stack_a;
+  bool heap = a != NULL;
   error_t err;
 
-  relay_waiter_init (&w);
-  a.namespace = abandon_take_ref (namespace);
-  a.task = abandon_take_ref (task);
-  a.pid_sub = 0;
-  a.flags = *flags_io;
-  a.piarray = NULL;
-  a.piarraylen = 0;
-  a.waits = NULL;
-  a.waits_len = 0;
-  a.t_ppid = a.t_pgrp = a.t_session = a.t_logincollection
+  if (!a)
+    a = &stack_a;
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->pid_sub = 0;
+  a->flags = *flags_io;
+  a->piarray = NULL;
+  a->piarraylen = 0;
+  a->waits = NULL;
+  a->waits_len = 0;
+  a->t_ppid = a->t_pgrp = a->t_session = a->t_logincollection
     = MACH_PORT_NULL;
-  a.flags_io = flags_io;
-  a.piarray_out = piarray_out;
-  a.piarraylen_out = piarraylen_out;
-  a.waits_out = waits_out;
-  a.waits_len_out = waits_len_out;
-  a.t_ppid_out = t_ppid_out;
-  a.t_pgrp_out = t_pgrp_out;
-  a.t_session_out = t_session_out;
-  a.t_logincollection_out = t_logincollection_out;
+  a->flags_io = flags_io;
+  a->piarray_out = piarray_out;
+  a->piarraylen_out = piarraylen_out;
+  a->waits_out = waits_out;
+  a->waits_len_out = waits_len_out;
+  a->t_ppid_out = t_ppid_out;
+  a->t_pgrp_out = t_pgrp_out;
+  a->t_session_out = t_session_out;
+  a->t_logincollection_out = t_logincollection_out;
 
-  err = relay_abandon_run (namespace, procinfo_body, &a, &w,
-			   procinfo_adopt, NULL);
-  if (err && w.ran_inline)
-    {
-      /* Inline error path only: pool path already freed these in
-	 the body tail (adopt zeroed them on success). */
-      if (a.piarray)
-	munmap ((void *) a.piarray, a.piarraylen * sizeof (int));
-      if (a.waits)
-	munmap ((void *) a.waits, a.waits_len);
-      if (MACH_PORT_VALID (a.t_ppid))
-	mach_port_deallocate (mach_task_self (), a.t_ppid);
-      if (MACH_PORT_VALID (a.t_pgrp))
-	mach_port_deallocate (mach_task_self (), a.t_pgrp);
-      if (MACH_PORT_VALID (a.t_session))
-	mach_port_deallocate (mach_task_self (), a.t_session);
-      if (MACH_PORT_VALID (a.t_logincollection))
-	mach_port_deallocate (mach_task_self (), a.t_logincollection);
-    }
-  relay_waiter_destroy (&w);
+  err = relay_abandon_run (namespace, procinfo_body, a, heap,
+			   procinfo_adopt, procinfo_cleanup, NULL);
   return err;
 }
 
@@ -1233,11 +1230,6 @@ loginid_body (void *argp, struct relay_waiter *w)
 	     err = relay_task_then_leg (a->namespace, a->task,
 					loginid_leg, a, &a->pid_sub));
   w->err = err;
-
-  relay_worker_finish (w);
-
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 static void
@@ -1245,6 +1237,14 @@ loginid_adopt (void *argp)
 {
   struct loginid_arg *a = argp;
   *a->leader_out = a->leader_sub;
+}
+
+static void
+loginid_cleanup (void *argp)
+{
+  struct loginid_arg *a = argp;
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 struct loginpids_arg
@@ -1275,14 +1275,6 @@ loginpids_body (void *argp, struct relay_waiter *w)
 	     err = relay_task_then_leg (a->namespace, a->task,
 					loginpids_leg, a, &a->pid_sub));
   w->err = err;
-
-  relay_worker_finish (w);
-
-  if (a->arr)
-    vm_deallocate (mach_task_self (), (vm_address_t) a->arr,
-		   a->n * sizeof (pid_t));
-  mach_port_deallocate (mach_task_self (), a->namespace);
-  mach_port_deallocate (mach_task_self (), a->task);
 }
 
 static void
@@ -1295,26 +1287,39 @@ loginpids_adopt (void *argp)
   a->n = 0;
 }
 
+static void
+loginpids_cleanup (void *argp)
+{
+  struct loginpids_arg *a = argp;
+  if (a->arr)
+    vm_deallocate (mach_task_self (), (vm_address_t) a->arr,
+		   a->n * sizeof (pid_t));
+  mach_port_deallocate (mach_task_self (), a->namespace);
+  mach_port_deallocate (mach_task_self (), a->task);
+}
+
 /* Bounded first legs.  Both enter unlocked, return LOCKED. */
 static error_t
 relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
 			pid_t *leader_out,
 			const struct timespec *shared_deadline)
 {
-  struct loginid_arg a;
-  struct relay_waiter w;
+  struct loginid_arg *a = malloc (sizeof *a);
+  struct loginid_arg stack_a;
+  bool heap = a != NULL;
   error_t err;
 
-  relay_waiter_init (&w);
-  a.namespace = abandon_take_ref (namespace);
-  a.task = abandon_take_ref (task);
-  a.pid_sub = 0;
-  a.leader_sub = 0;
-  a.leader_out = leader_out;
+  if (!a)
+    a = &stack_a;
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->pid_sub = 0;
+  a->leader_sub = 0;
+  a->leader_out = leader_out;
 
-  err = relay_abandon_run (namespace, loginid_body, &a, &w,
-			   loginid_adopt, shared_deadline);
-  relay_waiter_destroy (&w);
+  err = relay_abandon_run (namespace, loginid_body, a, heap,
+			   loginid_adopt, loginid_cleanup,
+			   shared_deadline);
   return err;
 }
 
@@ -1323,25 +1328,24 @@ relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
 			  pid_t **arr_out, mach_msg_type_number_t *n_out,
 			  const struct timespec *shared_deadline)
 {
-  struct loginpids_arg a;
-  struct relay_waiter w;
+  struct loginpids_arg *a = malloc (sizeof *a);
+  struct loginpids_arg stack_a;
+  bool heap = a != NULL;
   error_t err;
 
-  relay_waiter_init (&w);
-  a.namespace = abandon_take_ref (namespace);
-  a.task = abandon_take_ref (task);
-  a.pid_sub = 0;
-  a.arr = NULL;
-  a.n = 0;
-  a.arr_out = arr_out;
-  a.n_out = n_out;
+  if (!a)
+    a = &stack_a;
+  a->namespace = abandon_take_ref (namespace);
+  a->task = abandon_take_ref (task);
+  a->pid_sub = 0;
+  a->arr = NULL;
+  a->n = 0;
+  a->arr_out = arr_out;
+  a->n_out = n_out;
 
-  err = relay_abandon_run (namespace, loginpids_body, &a, &w,
-			   loginpids_adopt, shared_deadline);
-  if (err && w.ran_inline && a.arr)
-    vm_deallocate (mach_task_self (), (vm_address_t) a.arr,
-		   a.n * sizeof (pid_t));
-  relay_waiter_destroy (&w);
+  err = relay_abandon_run (namespace, loginpids_body, a, heap,
+			   loginpids_adopt, loginpids_cleanup,
+			   shared_deadline);
   return err;
 }
 

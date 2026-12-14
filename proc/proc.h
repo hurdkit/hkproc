@@ -261,13 +261,14 @@ struct proc *namespace_find_root (struct proc *);
    pool decrements it when a worker returns. */
 #define ABANDON_MAX_WORKERS 8
 
-/* Abandon rendezvous shared by every relay body (see mgt.c):
-   embedded at the head of each per-site arg struct.  The body
-   (pool thread, or the caller thread inline) runs the relay
-   RPCs and publishes done/err via relay_worker_finish; the
-   waiter copies results under w->lock then releases.  On
-   abandon the body owns the arg and frees it after its publish
-   tail observes refs==0. */
+/* Abandon rendezvous shared by every relay body (see mgt.c).
+   The waiter lives inside the driver's heap job, never on a
+   helper's stack: after an abandon timeout the pool thread may
+   touch it long after the helper returned.  The body runs the
+   relay RPCs and stores its verdict in w->err; the trampoline
+   then publishes via relay_worker_finish, the waiter copies
+   results under w->lock and drops refs to zero, and the
+   trampoline runs CLEANUP and frees the job + ARG. */
 struct relay_waiter
 {
   int done;
@@ -275,42 +276,35 @@ struct relay_waiter
   pthread_cond_t finished;
   pthread_mutex_t lock;
   error_t err;
-  /* Set by relay_abandon_run: the body ran on the caller thread
-     (pool at cap / no slot), so the caller still owns ARG and its
-     results.  Helpers use it to run their error cleanup exactly
-     once (the pool-path body tail already freed). */
-  int ran_inline;
 };
 
 void relay_waiter_init (struct relay_waiter *w);
 void relay_waiter_destroy (struct relay_waiter *w);
 /* Worker publish tail: mark done, wake waiter, wait until it
    copies or abandons (refs==0).  Returns with arg exclusively
-   the worker's to free. */
+   the worker's to clean up and free. */
 void relay_worker_finish (struct relay_waiter *w);
-/* Waiter tail: wait for done or DEADLINE; on timeout abandon
-   (worker owns the arg).  Returns true when done (results are
-   the caller's to copy under w->lock, then relay_waiter_release
-   hands ownership back to the worker), false on abandon. */
-bool relay_waiter_wait (struct relay_waiter *w,
-			const struct timespec *deadline);
-void relay_waiter_release (struct relay_waiter *w);
 
 /* Run BODY(ARG,W) as one abandon-bounded relay leg.  Enters with
-   global_lock released, returns with it held.  BODY runs on a
-   pool thread when a slot is available, inline on the caller
-   thread otherwise (pool at cap); the body issues its relay
-   RPCs bracketed by RELAY_RPC, exactly as the old per-site
-   workers did.  ADOPT, when non-NULL, runs under w->lock on the
-   done path to copy results out of ARG (zeroing them there so
-   the body's cleanup cannot double-free).  On abandon the body
-   is still running on the pool thread and owns ARG. */
+   global_lock released, returns with it held.  ARG is caller
+   storage already filled (including taken refs); ARG_IS_HEAP
+   says the driver may free it after CLEANUP (pool path, inline
+   path, and cooldown-refusal path all run CLEANUP exactly once;
+   a stack ARG is used only inline, never submitted).
+   BODY runs its relay RPCs bracketed by RELAY_RPC and must NOT
+   free results itself.  ADOPT, when non-NULL, runs under w->lock
+   on the done path to copy results out of ARG (zeroing them
+   there so CLEANUP cannot double-free).  On abandon the body
+   is still running on the pool thread; it owns the job + ARG
+   and the trampoline runs CLEANUP there. */
 typedef void (*relay_body_fn) (void *arg, struct relay_waiter *w);
 typedef void (*relay_adopt_fn) (void *arg);
+typedef void (*relay_cleanup_fn) (void *arg);
 error_t relay_abandon_run (mach_port_t namespace,
 			   relay_body_fn body, void *arg,
-			   struct relay_waiter *w,
+			   bool arg_is_heap,
 			   relay_adopt_fn adopt,
+			   relay_cleanup_fn cleanup,
 			   const struct timespec *shared_deadline);
 
 /* Shared "task then one call" chain used by the simple relays:
@@ -323,13 +317,14 @@ typedef error_t (*relay_leg_fn) (mach_port_t namespace, pid_t pid_sub,
 error_t relay_task_then_leg (mach_port_t namespace, mach_port_t task,
 			     relay_leg_fn leg, void *ctx, pid_t *pid_sub_out);
 
-/* Abandon-worker pool: fixed threads, lazily grown to the cap,
-   pinned at startup (the demux pool is unbounded and never
-   shrinks; creating a thread per relay leg cost ~0.1 ms each and
-   risked spawn failures under load).  A pool thread handles one
-   job at a time; a wedged job pins that thread until its RPC
-   returns, matching the old leaked-thread semantics.  Jobs are
-   detected at reap intervals in relay_cleanup_pending. */
+/* Abandon-worker pool: threads created lazily on submit up to
+   the cap, then kept for the process lifetime (the demux pool
+   is unbounded and never shrinks; creating a thread per relay
+   leg cost ~0.1 ms each and risked spawn failures under load).
+   A pool thread handles one job at a time; a wedged job pins
+   that thread until its RPC returns, matching the old
+   leaked-thread semantics.  Completed job wrappers are freed
+   by relay_cleanup_pending. */
 void relay_cleanup_pending (void);
 
 /* Shared absolute deadline for chained relay legs... */
