@@ -297,7 +297,11 @@ void relay_cooldown_resolve (struct relay_cooldown_state *st,
 			     uint64_t now_ms, bool ok);
 bool relay_cooldown_tripped (mach_port_t namespace);
 void relay_cooldown_note_timeout (mach_port_t namespace);
-void relay_cooldown_note_success (mach_port_t namespace);
+/* Resolve the in-flight probe (if any) by a completed leg's
+   result: success closes the cooldown, failure re-opens it.
+   No-op when no probe is in flight. */
+void relay_cooldown_resolve_result (mach_port_t namespace, error_t err);
+void relay_cooldown_resolve_success (mach_port_t namespace);
 
 /* Shared abandon-wait tail for every relay_* helper: with LOCK
    held, wait until *DONE or DEADLINE.  EINTR retries against the

@@ -38,6 +38,13 @@ int main(void){
   ck("expired admits again",relay_cooldown_admit(&st,63000),1);
   relay_cooldown_resolve(&st,64000,false);
   ck("reopen refuses",relay_cooldown_admit(&st,65000),0);
+  /* Lost probe (waiter died without resolving): after a full
+     grace window past expiry a fresh probe is re-admitted
+     instead of wedging shut forever.  Window opened at 64000,
+     expires 94000; grace ends 124000. */
+  ck("probe admitted after expiry",relay_cooldown_admit(&st,94000),1);
+  ck("lost probe refused within grace",relay_cooldown_admit(&st,100000),0);
+  ck("lost probe re-admitted past grace",relay_cooldown_admit(&st,124001),1);
   if(failures){printf("FAIL (%d)\n",failures);return 1;}
   printf("PASS (relay cooldown verdicts)\n");
   return 0;

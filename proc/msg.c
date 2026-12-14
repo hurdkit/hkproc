@@ -212,6 +212,7 @@ relay_getmsgport (mach_port_t namespace, mach_port_t task,
 	*msgport_out = mp;
       else if (MACH_PORT_VALID (mp))
 	mach_port_deallocate (mach_task_self (), mp);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -244,6 +245,7 @@ relay_getmsgport (mach_port_t namespace, mach_port_t task,
       pthread_cond_destroy (&a->finished);
       pthread_mutex_destroy (&a->lock);
       free (a);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -263,7 +265,7 @@ relay_getmsgport (mach_port_t namespace, mach_port_t task,
   /* Done: copy results while refs pins the arg; zero msgport so
      worker cleanup does not deallocate the handed-out right. */
   err = a->err;
-  if (!err) relay_cooldown_note_success (namespace);
+  relay_cooldown_resolve_result (namespace, err);
   if (!err)
     {
       *msgport_out = a->msgport;

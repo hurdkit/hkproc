@@ -189,6 +189,7 @@ relay_task2proc (mach_port_t namespace, mach_port_t task,
 	*outproc_out = op;
       else if (MACH_PORT_VALID (op))
 	mach_port_deallocate (mach_task_self (), op);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -218,6 +219,7 @@ relay_task2proc (mach_port_t namespace, mach_port_t task,
       pthread_cond_destroy (&a->finished);
       pthread_mutex_destroy (&a->lock);
       free (a);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -235,7 +237,7 @@ relay_task2proc (mach_port_t namespace, mach_port_t task,
       return ETIMEDOUT;
     }
   err = a->err;
-  if (!err) relay_cooldown_note_success (namespace);
+  relay_cooldown_resolve_result (namespace, err);
   if (!err)
     {
       *outproc_out = a->outproc;
@@ -630,6 +632,7 @@ relay_strarray (mach_port_t namespace, mach_port_t task, int which,
 	{ *buf_out = buf; *len_out = len; }
       else if (buf)
 	vm_deallocate (mach_task_self (), (vm_address_t) buf, len);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -668,6 +671,7 @@ relay_strarray (mach_port_t namespace, mach_port_t task, int which,
       pthread_cond_destroy (&a->finished);
       pthread_mutex_destroy (&a->lock);
       free (a);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -685,7 +689,7 @@ relay_strarray (mach_port_t namespace, mach_port_t task, int which,
       return ETIMEDOUT;
     }
   err = a->err;
-  if (!err) relay_cooldown_note_success (namespace);
+  relay_cooldown_resolve_result (namespace, err);
   if (!err)
     {
       *buf_out = a->buf;
@@ -934,6 +938,7 @@ relay_procinfo (mach_port_t namespace, mach_port_t task, int *flags_io,
 	  if (pia) munmap ((void *) pia, pian * sizeof (int));
 	  if (w) munmap ((void *) w, wl);
 	}
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -1018,7 +1023,7 @@ relay_procinfo (mach_port_t namespace, mach_port_t task, int *flags_io,
       return ETIMEDOUT;
     }
   err = a->err;
-  if (!err) relay_cooldown_note_success (namespace);
+  relay_cooldown_resolve_result (namespace, err);
   if (!err)
     {
       *flags_io = a->flags;
@@ -1544,6 +1549,7 @@ relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
 		    : proc_getloginid (namespace, pid_sub, &leader_sub)));
       if (!err)
 	*leader_out = leader_sub;
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -1571,6 +1577,7 @@ relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
       pthread_cond_destroy (&a->finished);
       pthread_mutex_destroy (&a->lock);
       free (a);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -1586,7 +1593,7 @@ relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
       return ETIMEDOUT;
     }
   err = a->err;
-  if (!err) relay_cooldown_note_success (namespace);
+  relay_cooldown_resolve_result (namespace, err);
   if (!err)
     *leader_out = a->leader_sub;
   a->refs = 0;
@@ -1627,6 +1634,7 @@ relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
       else if (arr)
 	vm_deallocate (mach_task_self (), (vm_address_t) arr,
 		       n * sizeof (pid_t));
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -1660,6 +1668,7 @@ relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
       pthread_cond_destroy (&a->finished);
       pthread_mutex_destroy (&a->lock);
       free (a);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -1675,7 +1684,7 @@ relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
       return ETIMEDOUT;
     }
   err = a->err;
-  if (!err) relay_cooldown_note_success (namespace);
+  relay_cooldown_resolve_result (namespace, err);
   if (!err)
     {
       *arr_out = a->arr;

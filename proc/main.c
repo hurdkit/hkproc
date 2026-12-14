@@ -180,7 +180,15 @@ relay_cooldown_admit (struct relay_cooldown_state *st, uint64_t now_ms)
     return true;
   if (now_ms < st->open_until_ms)
     return false;
-  if (st->probe_in_flight)
+  /* Expired: admit one probe.  A probe already in flight whose
+     window has long passed is assumed lost (its waiter died
+     without resolving: inline error paths, a killed demux
+     thread mid-relay) and is re-admitted rather than wedging
+     the namespace shut forever.  RELAY_COOLDOWN_SECS of grace
+     bounds the double-probe window to at most two legs. */
+  if (st->probe_in_flight
+      && now_ms < st->open_until_ms
+	+ (uint64_t) RELAY_COOLDOWN_SECS * 1000)
     return false;
   st->probe_in_flight = 1;
   return true;
@@ -277,16 +285,29 @@ relay_cooldown_note_timeout (mach_port_t namespace)
   pthread_mutex_unlock (&relay_cooldowns_lock);
 }
 
+/* Resolve a probe by its outcome; a no-op when no probe is in
+   flight (ordinary closed-state traffic must not touch the
+   window).  Success closes; failure re-opens.  Every completed
+   relay leg must resolve exactly once (waiter tails call
+   relay_cooldown_resolve_result; inline fallbacks should too),
+   otherwise probe_in_flight strands and the admit grace above
+   is the only recovery. */
 void
-relay_cooldown_note_success (mach_port_t namespace)
+relay_cooldown_resolve_result (mach_port_t namespace, error_t err)
 {
   struct relay_cooldown_entry *e;
 
   pthread_mutex_lock (&relay_cooldowns_lock);
   e = relay_cooldown_find (namespace, relay_cooldown_now_ms (), false);
   if (e && e->st.probe_in_flight)
-    relay_cooldown_resolve (&e->st, relay_cooldown_now_ms (), true);
+    relay_cooldown_resolve (&e->st, relay_cooldown_now_ms (), err == 0);
   pthread_mutex_unlock (&relay_cooldowns_lock);
+}
+
+void
+relay_cooldown_resolve_success (mach_port_t namespace)
+{
+  relay_cooldown_resolve_result (namespace, 0);
 }
 
 static void *

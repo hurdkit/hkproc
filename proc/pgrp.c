@@ -224,6 +224,7 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
 		  err = err ? err : proc_getsid (namespace, pid_sub, &sid_sub)));
       if (!err)
 	*sid_out = sid_sub;
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -253,6 +254,7 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
       pthread_cond_destroy (&a->finished);
       pthread_mutex_destroy (&a->lock);
       free (a);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -270,7 +272,7 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
       return ETIMEDOUT;
     }
   err = a->err;
-  if (!err) relay_cooldown_note_success (namespace);
+  relay_cooldown_resolve_result (namespace, err);
   if (!err)
     *sid_out = a->sid_sub;
   a->refs = 0;
@@ -434,6 +436,7 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
       else if (arr)
 	vm_deallocate (mach_task_self (), (vm_address_t) arr,
 		       n * sizeof (pid_t));
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -475,6 +478,7 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
       pthread_cond_destroy (&a->finished);
       pthread_mutex_destroy (&a->lock);
       free (a);
+      relay_cooldown_resolve_result (namespace, err);
       pthread_mutex_lock (&global_lock);
       return err;
     }
@@ -492,7 +496,7 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
       return ETIMEDOUT;
     }
   err = a->err;
-  if (!err) relay_cooldown_note_success (namespace);
+  relay_cooldown_resolve_result (namespace, err);
   if (!err)
     {
       *arr_out = a->arr;

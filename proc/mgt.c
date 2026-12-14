@@ -1129,6 +1129,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
 		      werr = proc_pid2task (namespace, pids[i],
 					    &a->tasks[i]);
 		    werr = 0; }));
+      relay_cooldown_resolve_result (namespace, werr);
     }
   else
     {
@@ -1156,7 +1157,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
 	 arg; zero each consumed slot so the worker's cleanup does
 	 not deallocate a second time. */
       pthread_mutex_unlock (&a->lock);
-      relay_cooldown_note_success (namespace);
+      relay_cooldown_resolve_success (namespace);
     }
 
   pthread_mutex_lock (&global_lock);
