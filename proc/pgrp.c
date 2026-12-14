@@ -252,13 +252,11 @@ S_proc_getsid (struct proc *callerp,
       RELAY_CALL (err,
 		  (relay_getsid_firstleg (p->p_task_namespace, p->p_task,
 					  &sid_sub, &chain_deadline),
-		   err = 0,
-		   !err
-		     ? (pthread_mutex_unlock (&global_lock),
+		   err = err ? err
+		     : (pthread_mutex_unlock (&global_lock),
 			namespace_translate_pids (p->p_task_namespace,
 						  &sid_sub, 1,
-						  &chain_deadline))
-		     : err),
+						  &chain_deadline))),
 		  { *sid = sid_sub; return 0; },
 		  p = pid_find (pid),
 		  if (!p)
