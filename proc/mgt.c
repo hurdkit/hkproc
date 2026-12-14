@@ -1016,8 +1016,6 @@ namespace_is_subprocess (struct proc *p)
    pids may be a dying stack variable at abandon) with its own
    +1 on the namespace.  Past the shared ABANDON_MAX_WORKERS cap
    the caller runs inline instead of leaking another thread. */
-pthread_mutex_t translate_workers_lock = PTHREAD_MUTEX_INITIALIZER;
-int translate_workers_live;
 
 /* --- abandon-worker pool (see proc.h) --- */
 
@@ -1070,13 +1068,6 @@ relay_pool_thread (void *unused)
       j->reap_next = relay_pool_done_head;
       relay_pool_done_head = j;
       pthread_mutex_unlock (&relay_pool_lock);
-      /* Cap counter: pool-owned now (workers no longer decrement
-	 it at their tails).  Decremented here, before the job is
-	 reaped, so a finished-but-unreaped job does not count. */
-      pthread_mutex_lock (&translate_workers_lock);
-      if (translate_workers_live > 0)
-	translate_workers_live--;
-      pthread_mutex_unlock (&translate_workers_lock);
     }
   return NULL;
 }
@@ -1084,13 +1075,10 @@ relay_pool_thread (void *unused)
 /* Submit a job to the pool, growing it if needed.  Returns false
    when the pool is at cap, the job allocation failed, or no
    thread could be created and none exists... the caller then
-   runs inline (existing fallback).  The pool owns both counters:
-   relay_pool_live (submitted minus completed, under
-   relay_pool_lock) gates submission at ABANDON_MAX_WORKERS, and
-   translate_workers_live (under translate_workers_lock) mirrors
-   it for the legacy readers; workers no longer decrement either
-   at their tails, the pool thread does when the worker returns.
-   Completed jobs are freed by relay_cleanup_pending. */
+   runs inline (existing fallback).  relay_pool_live (submitted
+   minus completed, under relay_pool_lock) is the sole cap count;
+   the pool thread decrements it when a worker returns, before
+   the job is reaped (freed) by relay_cleanup_pending. */
 bool
 relay_pool_submit (void *(*fn) (void *), void *arg)
 {
@@ -1186,7 +1174,8 @@ relay_pool_submit (void *(*fn) (void *), void *arg)
   return true;
 }
 
-/* Reap completed jobs (free+count down), lazily grow pool. */
+/* Reap completed jobs (free).  Pool growth lives only in submit:
+   a cleanup-time spawn would grow threads nobody asked for. */
 void
 relay_cleanup_pending (void)
 {
@@ -1200,23 +1189,162 @@ relay_cleanup_pending (void)
       free (j);
       pthread_mutex_lock (&relay_pool_lock);
     }
-  if (relay_pool_live < ABANDON_MAX_WORKERS
-      && relay_pool_threads < ABANDON_MAX_WORKERS)
+  pthread_mutex_unlock (&relay_pool_lock);
+}
+
+/* --- abandon driver (see proc.h) --- */
+
+void
+relay_waiter_init (struct relay_waiter *w)
+{
+  w->done = 0;
+  w->refs = 1;
+  w->err = 0;
+  w->ran_inline = 0;
+  pthread_cond_init (&w->finished, NULL);
+  pthread_mutex_init (&w->lock, NULL);
+}
+
+void
+relay_waiter_destroy (struct relay_waiter *w)
+{
+  pthread_cond_destroy (&w->finished);
+  pthread_mutex_destroy (&w->lock);
+}
+
+void
+relay_worker_finish (struct relay_waiter *w)
+{
+  pthread_mutex_lock (&w->lock);
+  w->done = 1;
+  pthread_cond_signal (&w->finished);
+  while (w->refs > 0)
+    pthread_cond_wait (&w->finished, &w->lock);
+  pthread_mutex_unlock (&w->lock);
+}
+
+bool
+relay_waiter_wait (struct relay_waiter *w,
+		   const struct timespec *deadline)
+{
+  return abandon_wait (&w->done, &w->refs, &w->finished,
+		       &w->lock, deadline);
+}
+
+void
+relay_waiter_release (struct relay_waiter *w)
+{
+  pthread_mutex_lock (&w->lock);
+  w->refs = 0;
+  pthread_cond_broadcast (&w->finished);
+  pthread_mutex_unlock (&w->lock);
+}
+
+/* Pool-thread trampoline for relay_abandon_run: the body owns ARG
+   outright (it publishes via relay_worker_finish, then frees);
+   the job wrapper is freed by the pool's reap path. */
+struct relay_run_job
+{
+  relay_body_fn body;
+  void *arg;
+  struct relay_waiter *w;
+};
+
+static void *
+relay_run_thread (void *argp)
+{
+  struct relay_run_job *j = argp;
+  j->body (j->arg, j->w);
+  free (j);
+  return NULL;
+}
+
+error_t
+relay_abandon_run (mach_port_t namespace,
+		   relay_body_fn body, void *arg,
+		   struct relay_waiter *w,
+		   relay_adopt_fn adopt,
+		   const struct timespec *shared_deadline)
+{
+  struct relay_run_job *j;
+  struct timespec deadline;
+  error_t err;
+
+  /* Circuit breaker first (see proc.h cooldown): fail fast
+     instead of one abandon per task against a wedged home proc. */
+  if (relay_cooldown_tripped (namespace))
     {
-      pthread_t th;
-      if (pthread_create (&th, NULL, relay_pool_thread, NULL) == 0)
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
+
+  j = malloc (sizeof *j);
+  if (j)
+    {
+      j->body = body;
+      j->arg = arg;
+      j->w = w;
+      if (relay_pool_submit (relay_run_thread, j))
 	{
-	  pthread_detach (th);
-	  relay_pool_threads++;
+	  relay_deadline_pick (shared_deadline, &deadline);
+	  pthread_mutex_lock (&w->lock);
+	  if (!relay_waiter_wait (w, &deadline))
+	    {
+	      relay_cooldown_note_timeout (namespace);
+	      pthread_mutex_unlock (&w->lock);
+	      pthread_mutex_lock (&global_lock);
+	      return ETIMEDOUT;
+	    }
+	  err = w->err;
+	  relay_cooldown_resolve_result (namespace, err);
+	  if (!err && adopt)
+	    adopt (arg);
+	  relay_waiter_release (w);
+	  pthread_mutex_unlock (&global_lock);
+	  return err;
 	}
-      else
+      free (j);
+    }
+
+  /* Inline (no heap, or pool at cap): body runs on this thread
+     with a stack waiter; results are in ARG, which the caller
+     still owns.  The body's relay_worker_finish is a no-op here:
+     refs is preset to 0 so it returns at once.  ADOPT runs the
+     same as on the pool path so callers see one contract. */
+  w->refs = 0;
+  w->ran_inline = 1;
+  body (arg, w);
+  err = w->err;
+  relay_cooldown_resolve_result (namespace, err);
+  if (!err && adopt)
+    adopt (arg);
+  pthread_mutex_lock (&global_lock);
+  return err;
+}
+
+/* "task then one call" chain (see proc.h): cache-first task2pid,
+   LEG, stale-entry evict+refresh+rerun once on ESRCH. */
+error_t
+relay_task_then_leg (mach_port_t namespace, mach_port_t task,
+		     relay_leg_fn leg, void *ctx, pid_t *pid_sub_out)
+{
+  error_t err;
+
+  err = relay_task2pid (namespace, task, pid_sub_out);
+  if (err)
+    return err;
+  err = leg (namespace, *pid_sub_out, ctx);
+  if (err == ESRCH)
+    {
+      relay_subpid_evict_task (task);
+      err = proc_task2pid (namespace, task, pid_sub_out);
+      if (!err && *pid_sub_out > 0)
 	{
-	  unsigned long n = ++relay_pool_spawn_failures;
-	  if (n == 1 || n % 100 == 0)
-	    error (0, 0, "proc: relay pool spawn failed (%lu)", n);
+	  relay_subpid_store (namespace, task, *pid_sub_out);
+	  err = leg (namespace, *pid_sub_out, ctx);
 	}
     }
-  pthread_mutex_unlock (&relay_pool_lock);
+  return err;
 }
 
 /* --- subpid cache (see proc.h) --- */
@@ -1331,6 +1459,12 @@ relay_subpid_evict_task (mach_port_t task)
   for (i = 0; i < RELAY_SUBPID_CACHE_MAX; i++)
     if (relay_subpid_cache[i].task == task)
       {
+	/* Drop the cache's own send ref: the entry owned a +1 at
+	   store time, and clearing the key without deallocating
+	   leaked one right per evicted task (exit path churn). */
+	if (MACH_PORT_VALID (relay_subpid_cache[i].task))
+	  mach_port_deallocate (mach_task_self (),
+				relay_subpid_cache[i].task);
 	relay_subpid_cache[i].task = MACH_PORT_NULL;
 	relay_subpid_cache[i].namespace = MACH_PORT_NULL;
 	relay_subpid_cache[i].pid_sub = 0;
@@ -2092,6 +2226,8 @@ relay_send_bounded (mach_port_t namespace, mach_port_t task, mach_port_t parent)
       return mach_notify_new_task (namespace, task, parent);
     }
 
+  /* Send window equals the watchdog window (no abandon grace:
+     a one-way send times out into success delivery, see below). */
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += RELAY_TIMEOUT_SECS;
 

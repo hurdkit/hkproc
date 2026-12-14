@@ -256,11 +256,72 @@ struct proc *namespace_find_root (struct proc *);
 /* Shared cap for all caller-side abandon workers (translate,
    getmsgport, ...): each abandoned worker is one leaked thread
    blocked in its RPC, so outstanding workers are capped across
-   every abandon site, not per site.  Defined in mgt.c alongside
-   the translate worker that first used the protocol. */
-extern pthread_mutex_t translate_workers_lock;
-extern int translate_workers_live;
+   every abandon site, not per site.  relay_pool_live under
+   relay_pool_lock (mgt.c) is the sole owner of the count; the
+   pool decrements it when a worker returns. */
 #define ABANDON_MAX_WORKERS 8
+
+/* Abandon rendezvous shared by every relay body (see mgt.c):
+   embedded at the head of each per-site arg struct.  The body
+   (pool thread, or the caller thread inline) runs the relay
+   RPCs and publishes done/err via relay_worker_finish; the
+   waiter copies results under w->lock then releases.  On
+   abandon the body owns the arg and frees it after its publish
+   tail observes refs==0. */
+struct relay_waiter
+{
+  int done;
+  int refs;
+  pthread_cond_t finished;
+  pthread_mutex_t lock;
+  error_t err;
+  /* Set by relay_abandon_run: the body ran on the caller thread
+     (pool at cap / no slot), so the caller still owns ARG and its
+     results.  Helpers use it to run their error cleanup exactly
+     once (the pool-path body tail already freed). */
+  int ran_inline;
+};
+
+void relay_waiter_init (struct relay_waiter *w);
+void relay_waiter_destroy (struct relay_waiter *w);
+/* Worker publish tail: mark done, wake waiter, wait until it
+   copies or abandons (refs==0).  Returns with arg exclusively
+   the worker's to free. */
+void relay_worker_finish (struct relay_waiter *w);
+/* Waiter tail: wait for done or DEADLINE; on timeout abandon
+   (worker owns the arg).  Returns true when done (results are
+   the caller's to copy under w->lock, then relay_waiter_release
+   hands ownership back to the worker), false on abandon. */
+bool relay_waiter_wait (struct relay_waiter *w,
+			const struct timespec *deadline);
+void relay_waiter_release (struct relay_waiter *w);
+
+/* Run BODY(ARG,W) as one abandon-bounded relay leg.  Enters with
+   global_lock released, returns with it held.  BODY runs on a
+   pool thread when a slot is available, inline on the caller
+   thread otherwise (pool at cap); the body issues its relay
+   RPCs bracketed by RELAY_RPC, exactly as the old per-site
+   workers did.  ADOPT, when non-NULL, runs under w->lock on the
+   done path to copy results out of ARG (zeroing them there so
+   the body's cleanup cannot double-free).  On abandon the body
+   is still running on the pool thread and owns ARG. */
+typedef void (*relay_body_fn) (void *arg, struct relay_waiter *w);
+typedef void (*relay_adopt_fn) (void *arg);
+error_t relay_abandon_run (mach_port_t namespace,
+			   relay_body_fn body, void *arg,
+			   struct relay_waiter *w,
+			   relay_adopt_fn adopt,
+			   const struct timespec *shared_deadline);
+
+/* Shared "task then one call" chain used by the simple relays:
+   resolve TASK to a subpid (cache first), run LEG with it, and
+   on ESRCH (stale cache entry) evict, refresh, and re-run once.
+   Defined in mgt.c so the proc_task2pid stub stays out of this
+   header.  LEG is invoked as leg(namespace, pid_sub, ctx). */
+typedef error_t (*relay_leg_fn) (mach_port_t namespace, pid_t pid_sub,
+				 void *ctx);
+error_t relay_task_then_leg (mach_port_t namespace, mach_port_t task,
+			     relay_leg_fn leg, void *ctx, pid_t *pid_sub_out);
 
 /* Abandon-worker pool: fixed threads, lazily grown to the cap,
    pinned at startup (the demux pool is unbounded and never
@@ -334,28 +395,6 @@ relay_task2pid (mach_port_t namespace, mach_port_t task, pid_t *pid_out)
     relay_subpid_store (namespace, task, *pid_out);
   return err;
 }
-
-/* Retry a chained leg that consumed a cached subpid: on ESRCH the
-   cache entry is stale (task exited / pid recycled), so evict,
-   refresh via a fresh task2pid, and re-run the leg once.  CALL1
-   and CALL2 are comma expressions whose last term assigns the
-   error variable; LEGBODY is the retry expression.  Used by the
-   simple single-second-leg chains (getmsgport, getsid, login*,
-   pidarray); the multi-leg procinfo/strarray chains inline the
-   same pattern because their legs have side-effect buffers. */
-#define RELAY_CHAIN_RETRY(NAMESPACE, TASK, PID_SUB, ERR, LEGBODY)	\
-  ({ error_t e2 = (LEGBODY);						\
-     if (e2 == ESRCH)							\
-       {								\
-	 relay_subpid_evict_task (TASK);				\
-	 e2 = proc_task2pid (NAMESPACE, TASK, &(PID_SUB));		\
-	 if (!e2)							\
-	   {								\
-	     relay_subpid_store (NAMESPACE, TASK, (PID_SUB));		\
-	     e2 = (LEGBODY);						\
-	   }								\
-       }								\
-     e2; })
 
 /* Per-namespace relay cooldown (circuit breaker): a whole census
    fans out into one abandon-bounded relay per task (getprocinfo,
@@ -453,22 +492,15 @@ abandon_take_ref (mach_port_t port)
   return MACH_PORT_NULL;
 }
 
-/* Claim one abandon-worker slot under the shared cap and spawn
-   WORKER(ARG).  On success the worker is detached and *out_worker
-   is set; the worker drops the cap count when it frees ARG.  On
-   cap/spawn failure returns false with the count unchanged and
-   the caller runs its relay inline (its existing fallback). */
+/* Legacy true-to-pool-thread entry used by relay_send_bounded
+   (mgt.c), whose waiter protocol differs (one-way send, timeout
+   returns success).  New relay legs use relay_abandon_run. */
 static inline bool
 abandon_spawn (void *(*worker) (void *), void *arg, pthread_t *out_worker)
 {
   (void) out_worker;
   extern bool relay_pool_submit (void *(*fn) (void *), void *arg);
-  if (!relay_pool_submit (worker, arg))
-    return false;
-  pthread_mutex_lock (&translate_workers_lock);
-  translate_workers_live++;
-  pthread_mutex_unlock (&translate_workers_lock);
-  return true;
+  return relay_pool_submit (worker, arg);
 }
 void process_has_exited (struct proc *);
 void alert_parent (struct proc *);

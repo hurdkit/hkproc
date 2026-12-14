@@ -143,138 +143,64 @@ struct getmsgport_arg
   mach_port_t task;
   pid_t pid_sub;
   mach_port_t msgport;
-  error_t err;
-  int done;
-  int refs;
-  pthread_cond_t finished;
-  pthread_mutex_t lock;
+  mach_port_t *msgport_out;
 };
 
-static void *
-getmsgport_worker (void *argp)
+static error_t
+getmsgport_leg (mach_port_t namespace, pid_t pid_sub, void *ctx)
+{
+  struct getmsgport_arg *a = ctx;
+  return proc_getmsgport (namespace, pid_sub, &a->msgport);
+}
+
+static void
+getmsgport_body (void *argp, struct relay_waiter *w)
 {
   struct getmsgport_arg *a = argp;
-  error_t err = 0;
+  error_t err;
 
   /* One bracket for the whole chain: task2pid then getmsgport. */
   RELAY_RPC (a->namespace, err,
-	     (err = relay_task2pid (a->namespace, a->task, &a->pid_sub),
-	      err = err ? err
-		: RELAY_CHAIN_RETRY (a->namespace, a->task, a->pid_sub, err,
-				     proc_getmsgport (a->namespace, a->pid_sub, &a->msgport))));
-  a->err = err;
+	     err = relay_task_then_leg (a->namespace, a->task,
+					getmsgport_leg, a, &a->pid_sub));
+  w->err = err;
 
-  abandon_worker_finish (&a->done, &a->refs,
-  			 &a->finished, &a->lock);
+  relay_worker_finish (w);
 
   if (MACH_PORT_VALID (a->msgport))
     mach_port_deallocate (mach_task_self (), a->msgport);
   mach_port_deallocate (mach_task_self (), a->namespace);
   mach_port_deallocate (mach_task_self (), a->task);
-  pthread_cond_destroy (&a->finished);
-  pthread_mutex_destroy (&a->lock);
-  free (a);
-  return NULL;
 }
 
-/* Bounded getmsgport relay: worker under the shared cap, wait
-   RELAY_TIMEOUT_SECS+1.  ETIMEDOUT on abandon (caller falls back);
-   inline at cap.  Enters unlocked, returns with global_lock held.
-   On success *msgport_out is ours. */
+static void
+getmsgport_adopt (void *argp)
+{
+  struct getmsgport_arg *a = argp;
+  *a->msgport_out = a->msgport;
+  a->msgport = MACH_PORT_NULL;
+}
+
+/* Bounded getmsgport relay.  Enters unlocked, returns with
+   global_lock held.  On success *msgport_out is ours. */
 static error_t
 relay_getmsgport (mach_port_t namespace, mach_port_t task,
 		  mach_port_t *msgport_out)
 {
-  /* Cooldown circuit breaker: a wedged home proc fails
-     fast here instead of one 6s abandon per task. */
-  if (relay_cooldown_tripped (namespace))
-    {
-      pthread_mutex_lock (&global_lock);
-      return RELAY_COOLDOWN_ERR;
-    }
-  struct getmsgport_arg *a = malloc (sizeof *a);
-  struct timespec deadline;
-  pthread_t worker;
-  int spawned = 0;
+  struct getmsgport_arg a;
+  struct relay_waiter w;
   error_t err;
 
-  if (!a)
-    {
-      /* No heap: run inline (interrupt-bounded only). */
-      pid_t pid_sub = 0;
-      mach_port_t mp = MACH_PORT_NULL;
-      RELAY_RPC (namespace, err,
-		 (err = relay_task2pid (namespace, task, &pid_sub),
-		  err = err ? err : RELAY_CHAIN_RETRY (namespace, task, pid_sub, err,
-						       proc_getmsgport (namespace, pid_sub, &mp))));
-      if (!err)
-	*msgport_out = mp;
-      else if (MACH_PORT_VALID (mp))
-	mach_port_deallocate (mach_task_self (), mp);
-      relay_cooldown_resolve_result (namespace, err);
-      pthread_mutex_lock (&global_lock);
-      return err;
-    }
+  relay_waiter_init (&w);
+  a.namespace = abandon_take_ref (namespace);
+  a.task = abandon_take_ref (task);
+  a.pid_sub = 0;
+  a.msgport = MACH_PORT_NULL;
+  a.msgport_out = msgport_out;
 
-  a->namespace = abandon_take_ref (namespace);
-  a->task = abandon_take_ref (task);
-  a->pid_sub = 0;
-  a->msgport = MACH_PORT_NULL;
-  a->err = 0;
-  a->done = 0;
-  a->refs = 1;
-  pthread_cond_init (&a->finished, NULL);
-  pthread_mutex_init (&a->lock, NULL);
-
-  spawned = abandon_spawn (getmsgport_worker, a, &worker);
-
-  if (!spawned)
-    {
-      pid_t pid_sub = 0;
-      mach_port_t mp = MACH_PORT_NULL;
-      RELAY_RPC (namespace, err,
-		 (err = relay_task2pid (namespace, task, &pid_sub),
-		  err = err ? err : RELAY_CHAIN_RETRY (namespace, task, pid_sub, err,
-						       proc_getmsgport (namespace, pid_sub, &mp))));
-      if (!err)
-	*msgport_out = mp;
-      else if (MACH_PORT_VALID (mp))
-	mach_port_deallocate (mach_task_self (), mp);
-      mach_port_deallocate (mach_task_self (), a->namespace);
-      mach_port_deallocate (mach_task_self (), a->task);
-      pthread_cond_destroy (&a->finished);
-      pthread_mutex_destroy (&a->lock);
-      free (a);
-      relay_cooldown_resolve_result (namespace, err);
-      pthread_mutex_lock (&global_lock);
-      return err;
-    }
-
-  clock_gettime (CLOCK_REALTIME, &deadline);
-  deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
-
-  pthread_mutex_lock (&a->lock);
-  if (!abandon_wait (&a->done, &a->refs, &a->finished,
-                        &a->lock, &deadline))
-    {
-      relay_cooldown_note_timeout (namespace);
-      pthread_mutex_unlock (&a->lock);
-      pthread_mutex_lock (&global_lock);
-      return ETIMEDOUT;
-    }
-  /* Done: copy results while refs pins the arg; zero msgport so
-     worker cleanup does not deallocate the handed-out right. */
-  err = a->err;
-  relay_cooldown_resolve_result (namespace, err);
-  if (!err)
-    {
-      *msgport_out = a->msgport;
-      a->msgport = MACH_PORT_NULL;
-    }
-  a->refs = 0;
-  pthread_cond_broadcast (&a->finished);
-  pthread_mutex_unlock (&a->lock);
-  pthread_mutex_lock (&global_lock);
+  err = relay_abandon_run (namespace, getmsgport_body, &a, &w,
+			   getmsgport_adopt, NULL);
+  relay_waiter_destroy (&w);
   return err;
 }
 
