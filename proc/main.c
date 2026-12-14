@@ -163,13 +163,8 @@ relay_slot_make_key (void)
     pthread_key_create (&relay_slot_key, relay_slot_release) == 0;
 }
 
-static uint64_t
-relay_now_ms (void)
-{
-  struct timespec ts;
-  clock_gettime (CLOCK_MONOTONIC, &ts);
-  return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
-}
+/* relay_now_ms is defined in proc.h (shared with mgt.c's subpid
+   cache); no TU-local copy here. */
 
 /* --- per-namespace relay cooldown (see proc.h) --- */
 
@@ -344,6 +339,9 @@ relay_watchdog_thread (void *arg)
 
       nanosleep (&pause, NULL);
       now = relay_now_ms ();
+      /* Reap finished pool jobs (and scratch the queue) on the
+	 same 50 ms tick; cheap when idle. */
+      relay_cleanup_pending ();
       /* Collect under the lock (no allocation, no thread
 	 creation, no RPC): spawn outside it below.  Only the TOP
 	 level of each slot is checked per tick.  That is adequate

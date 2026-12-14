@@ -158,9 +158,10 @@ getmsgport_worker (void *argp)
 
   /* One bracket for the whole chain: task2pid then getmsgport. */
   RELAY_RPC (a->namespace, err,
-	     (err = proc_task2pid (a->namespace, a->task, &a->pid_sub),
+	     (err = relay_task2pid (a->namespace, a->task, &a->pid_sub),
 	      err = err ? err
-		: proc_getmsgport (a->namespace, a->pid_sub, &a->msgport)));
+		: RELAY_CHAIN_RETRY (a->namespace, a->task, a->pid_sub, err,
+				     proc_getmsgport (a->namespace, a->pid_sub, &a->msgport))));
   a->err = err;
 
   abandon_worker_finish (&a->done, &a->refs,
@@ -173,9 +174,6 @@ getmsgport_worker (void *argp)
   pthread_cond_destroy (&a->finished);
   pthread_mutex_destroy (&a->lock);
   free (a);
-  pthread_mutex_lock (&translate_workers_lock);
-  translate_workers_live--;
-  pthread_mutex_unlock (&translate_workers_lock);
   return NULL;
 }
 
@@ -206,8 +204,9 @@ relay_getmsgport (mach_port_t namespace, mach_port_t task,
       pid_t pid_sub = 0;
       mach_port_t mp = MACH_PORT_NULL;
       RELAY_RPC (namespace, err,
-		 (err = proc_task2pid (namespace, task, &pid_sub),
-		  err = err ? err : proc_getmsgport (namespace, pid_sub, &mp)));
+		 (err = relay_task2pid (namespace, task, &pid_sub),
+		  err = err ? err : RELAY_CHAIN_RETRY (namespace, task, pid_sub, err,
+						       proc_getmsgport (namespace, pid_sub, &mp))));
       if (!err)
 	*msgport_out = mp;
       else if (MACH_PORT_VALID (mp))
@@ -234,8 +233,9 @@ relay_getmsgport (mach_port_t namespace, mach_port_t task,
       pid_t pid_sub = 0;
       mach_port_t mp = MACH_PORT_NULL;
       RELAY_RPC (namespace, err,
-		 (err = proc_task2pid (namespace, task, &pid_sub),
-		  err = err ? err : proc_getmsgport (namespace, pid_sub, &mp)));
+		 (err = relay_task2pid (namespace, task, &pid_sub),
+		  err = err ? err : RELAY_CHAIN_RETRY (namespace, task, pid_sub, err,
+						       proc_getmsgport (namespace, pid_sub, &mp))));
       if (!err)
 	*msgport_out = mp;
       else if (MACH_PORT_VALID (mp))

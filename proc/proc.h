@@ -249,7 +249,8 @@ bool relay_begin (mach_port_t port);
 error_t relay_end (bool pushed, error_t err);
 
 int namespace_is_subprocess (struct proc *p);
-error_t namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len);
+error_t namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
+				  const struct timespec *shared_deadline);
 struct proc *namespace_find_root (struct proc *);
 
 /* Shared cap for all caller-side abandon workers (translate,
@@ -260,6 +261,101 @@ struct proc *namespace_find_root (struct proc *);
 extern pthread_mutex_t translate_workers_lock;
 extern int translate_workers_live;
 #define ABANDON_MAX_WORKERS 8
+
+/* Abandon-worker pool: fixed threads, lazily grown to the cap,
+   pinned at startup (the demux pool is unbounded and never
+   shrinks; creating a thread per relay leg cost ~0.1 ms each and
+   risked spawn failures under load).  A pool thread handles one
+   job at a time; a wedged job pins that thread until its RPC
+   returns, matching the old leaked-thread semantics.  Jobs are
+   detected at reap intervals in relay_cleanup_pending. */
+void relay_cleanup_pending (void);
+
+/* Shared absolute deadline for chained relay legs... */
+static inline void
+relay_deadline_init (struct timespec *dl)
+{
+  clock_gettime (CLOCK_REALTIME, dl);
+  dl->tv_sec += RELAY_TIMEOUT_SECS + 1;
+}
+
+static inline void
+relay_deadline_pick (const struct timespec *shared,
+		     struct timespec *out)
+{
+  struct timespec fresh;
+  relay_deadline_init (&fresh);
+  if (shared && (fresh.tv_sec > shared->tv_sec
+		 || (fresh.tv_sec == shared->tv_sec
+		     && fresh.tv_nsec > shared->tv_nsec)))
+    *out = *shared;
+  else
+    *out = fresh;
+}
+
+/* Monotonic millisecond clock shared by the relay brackets
+   (main.c) and the subpid cache (mgt.c). */
+static inline uint64_t
+relay_now_ms (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+}
+
+/* Subpid cache: task -> subnamespace pid (plus the task's send ref
+   as the cache key).  Eliminates one RPC per relay leg after the
+   first: task2pid is a hash lookup in the home proc, but through
+   the forwarder it costs a full Mach round trip each time. */
+void relay_subpid_evict_task (mach_port_t task);
+pid_t relay_subpid_lookup (mach_port_t namespace, mach_port_t task);
+void relay_subpid_store (mach_port_t namespace, mach_port_t task, pid_t pid_sub);
+
+/* Resolve TASK to its subnamespace pid: cache hit wins (zero
+   RPCs), else the real proc_task2pid stub and a store on success.
+   Defined here (static inline) so every relay chain shares it;
+   the stub itself is declared by the generated process_U.h in
+   each TU that uses it.  A cached hit that the chained leg then
+   rejects is the chain's problem: it evicts and retries once
+   with a fresh lookup (see the per-site patterns). */
+static inline error_t
+relay_task2pid (mach_port_t namespace, mach_port_t task, pid_t *pid_out)
+{
+  pid_t cached = relay_subpid_lookup (namespace, task);
+  error_t err;
+
+  if (cached > 0)
+    {
+      *pid_out = cached;
+      return 0;
+    }
+  err = proc_task2pid (namespace, task, pid_out);
+  if (!err && *pid_out > 0)
+    relay_subpid_store (namespace, task, *pid_out);
+  return err;
+}
+
+/* Retry a chained leg that consumed a cached subpid: on ESRCH the
+   cache entry is stale (task exited / pid recycled), so evict,
+   refresh via a fresh task2pid, and re-run the leg once.  CALL1
+   and CALL2 are comma expressions whose last term assigns the
+   error variable; LEGBODY is the retry expression.  Used by the
+   simple single-second-leg chains (getmsgport, getsid, login*,
+   pidarray); the multi-leg procinfo/strarray chains inline the
+   same pattern because their legs have side-effect buffers. */
+#define RELAY_CHAIN_RETRY(NAMESPACE, TASK, PID_SUB, ERR, LEGBODY)	\
+  ({ error_t e2 = (LEGBODY);						\
+     if (e2 == ESRCH)							\
+       {								\
+	 relay_subpid_evict_task (TASK);				\
+	 e2 = proc_task2pid (NAMESPACE, TASK, &(PID_SUB));		\
+	 if (!e2)							\
+	   {								\
+	     relay_subpid_store (NAMESPACE, TASK, (PID_SUB));		\
+	     e2 = (LEGBODY);						\
+	   }								\
+       }								\
+     e2; })
 
 /* Per-namespace relay cooldown (circuit breaker): a whole census
    fans out into one abandon-bounded relay per task (getprocinfo,
@@ -365,19 +461,14 @@ abandon_take_ref (mach_port_t port)
 static inline bool
 abandon_spawn (void *(*worker) (void *), void *arg, pthread_t *out_worker)
 {
-  bool spawned = false;
+  (void) out_worker;
+  extern bool relay_pool_submit (void *(*fn) (void *), void *arg);
+  if (!relay_pool_submit (worker, arg))
+    return false;
   pthread_mutex_lock (&translate_workers_lock);
-  if (translate_workers_live < ABANDON_MAX_WORKERS)
-    {
-      translate_workers_live++;
-      spawned = !pthread_create (out_worker, NULL, worker, arg);
-      if (!spawned)
-	translate_workers_live--;
-    }
+  translate_workers_live++;
   pthread_mutex_unlock (&translate_workers_lock);
-  if (spawned)
-    pthread_detach (*out_worker);
-  return spawned;
+  return true;
 }
 void process_has_exited (struct proc *);
 void alert_parent (struct proc *);

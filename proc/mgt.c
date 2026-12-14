@@ -1019,6 +1019,325 @@ namespace_is_subprocess (struct proc *p)
 pthread_mutex_t translate_workers_lock = PTHREAD_MUTEX_INITIALIZER;
 int translate_workers_live;
 
+/* --- abandon-worker pool (see proc.h) --- */
+
+struct relay_job;
+typedef void *(*relay_worker_fn) (void *);
+
+struct relay_job
+{
+  relay_worker_fn fn;
+  void *arg;
+  struct relay_job *next;
+  int completed;
+  int detached;
+  struct relay_job *reap_next;
+};
+
+static pthread_mutex_t relay_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t relay_pool_cond = PTHREAD_COND_INITIALIZER;
+static struct relay_job *relay_pool_queue_head;
+static struct relay_job *relay_pool_queue_tail;
+static struct relay_job *relay_pool_done_head;
+static int relay_pool_threads;
+static int relay_pool_spawn_failures;
+static int relay_pool_live;
+
+static void *
+relay_pool_thread (void *unused)
+{
+  (void) unused;
+  for (;;)
+    {
+      struct relay_job *j;
+      void *(*fn) (void *);
+      void *arg;
+      /* Wait for a queued job. */
+      pthread_mutex_lock (&relay_pool_lock);
+      while (!relay_pool_queue_head)
+	pthread_cond_wait (&relay_pool_cond, &relay_pool_lock);
+      j = relay_pool_queue_head;
+      relay_pool_queue_head = j->next;
+      if (!relay_pool_queue_head)
+	relay_pool_queue_tail = NULL;
+      fn = j->fn;
+      arg = j->arg;
+      pthread_mutex_unlock (&relay_pool_lock);
+      fn (arg);
+      pthread_mutex_lock (&relay_pool_lock);
+      j->completed = 1;
+      relay_pool_live--;
+      j->reap_next = relay_pool_done_head;
+      relay_pool_done_head = j;
+      pthread_mutex_unlock (&relay_pool_lock);
+      /* Cap counter: pool-owned now (workers no longer decrement
+	 it at their tails).  Decremented here, before the job is
+	 reaped, so a finished-but-unreaped job does not count. */
+      pthread_mutex_lock (&translate_workers_lock);
+      if (translate_workers_live > 0)
+	translate_workers_live--;
+      pthread_mutex_unlock (&translate_workers_lock);
+    }
+  return NULL;
+}
+
+/* Submit a job to the pool, growing it if needed.  Returns false
+   when the pool is at cap, the job allocation failed, or no
+   thread could be created and none exists... the caller then
+   runs inline (existing fallback).  The pool owns both counters:
+   relay_pool_live (submitted minus completed, under
+   relay_pool_lock) gates submission at ABANDON_MAX_WORKERS, and
+   translate_workers_live (under translate_workers_lock) mirrors
+   it for the legacy readers; workers no longer decrement either
+   at their tails, the pool thread does when the worker returns.
+   Completed jobs are freed by relay_cleanup_pending. */
+bool
+relay_pool_submit (void *(*fn) (void *), void *arg)
+{
+  struct relay_job *j;
+  bool queued = false;
+
+  /* Cap check first (under the pool lock): past the cap the
+     caller runs inline, exactly as the old per-job spawn did.
+     Checking before malloc/allocation avoids consuming the
+     queue slot for a job that will be refused.  The count is
+     pool_live (submitted minus completed), decremented by the
+     pool thread when a worker returns. */
+  pthread_mutex_lock (&relay_pool_lock);
+  if (relay_pool_live >= ABANDON_MAX_WORKERS)
+    {
+      pthread_mutex_unlock (&relay_pool_lock);
+      return false;
+    }
+  pthread_mutex_unlock (&relay_pool_lock);
+
+  j = malloc (sizeof *j);
+  if (!j)
+    return false;
+  j->fn = fn;
+  j->arg = arg;
+  j->completed = 0;
+  j->detached = 0;
+  j->reap_next = NULL;
+
+  pthread_mutex_lock (&relay_pool_lock);
+  /* Re-check under the lock (a concurrent submit may have taken
+     the last slot while we allocated). */
+  if (relay_pool_live >= ABANDON_MAX_WORKERS)
+    {
+      pthread_mutex_unlock (&relay_pool_lock);
+      free (j);
+      return false;
+    }
+  if (relay_pool_queue_tail)
+    {
+      relay_pool_queue_tail->next = j;
+      relay_pool_queue_tail = j;
+    }
+  else
+    {
+      relay_pool_queue_head = relay_pool_queue_tail = j;
+    }
+  j->next = NULL;
+  /* Grow if no idle thread is obviously waiting... we count
+     threads vs live jobs: if every thread is busy (live ==
+     threads) and we are below cap, spawn one more.  A fresh
+     thread will drain the queue. */
+  if (relay_pool_live >= relay_pool_threads
+      && relay_pool_threads < ABANDON_MAX_WORKERS)
+    {
+      pthread_t th;
+      if (pthread_create (&th, NULL, relay_pool_thread, NULL) == 0)
+	{
+	  pthread_detach (th);
+	  relay_pool_threads++;
+	  queued = true;
+	}
+      else
+	{
+	  unsigned long n = ++relay_pool_spawn_failures;
+	  if (n == 1 || n % 100 == 0)
+	    error (0, 0, "proc: relay pool spawn failed (%lu)", n);
+	}
+    }
+  else
+    queued = true;
+  if (!queued && relay_pool_threads == 0)
+    {
+      /* No thread can ever run this job: unlink, free, tell the
+	 caller to run inline (existing fallback) rather than
+	 waiting out the abandon deadline for a worker that does
+	 not exist. */
+      if (relay_pool_queue_head == j)
+	relay_pool_queue_head = NULL;
+      if (relay_pool_queue_tail == j)
+	relay_pool_queue_tail = NULL;
+      pthread_mutex_unlock (&relay_pool_lock);
+      free (j);
+      return false;
+    }
+  /* Spawn failed but threads exist: an idle/busy thread will
+     drain the queue; report true so the caller waits (bounded by
+     its abandon deadline) rather than running a wedged RPC
+     inline on the caller thread. */
+  relay_pool_live++;
+  pthread_cond_signal (&relay_pool_cond);
+  pthread_mutex_unlock (&relay_pool_lock);
+  return true;
+}
+
+/* Reap completed jobs (free+count down), lazily grow pool. */
+void
+relay_cleanup_pending (void)
+{
+  struct relay_job *j;
+
+  pthread_mutex_lock (&relay_pool_lock);
+  while ((j = relay_pool_done_head) != NULL)
+    {
+      relay_pool_done_head = j->reap_next;
+      pthread_mutex_unlock (&relay_pool_lock);
+      free (j);
+      pthread_mutex_lock (&relay_pool_lock);
+    }
+  if (relay_pool_live < ABANDON_MAX_WORKERS
+      && relay_pool_threads < ABANDON_MAX_WORKERS)
+    {
+      pthread_t th;
+      if (pthread_create (&th, NULL, relay_pool_thread, NULL) == 0)
+	{
+	  pthread_detach (th);
+	  relay_pool_threads++;
+	}
+      else
+	{
+	  unsigned long n = ++relay_pool_spawn_failures;
+	  if (n == 1 || n % 100 == 0)
+	    error (0, 0, "proc: relay pool spawn failed (%lu)", n);
+	}
+    }
+  pthread_mutex_unlock (&relay_pool_lock);
+}
+
+/* --- subpid cache (see proc.h) --- */
+
+#define RELAY_SUBPID_CACHE_MAX 256
+#define RELAY_SUBPID_TTL_MS 60000
+
+struct relay_subpid_entry
+{
+  mach_port_t namespace;
+  mach_port_t task;		/* send ref owned by cache */
+  pid_t pid_sub;
+  uint64_t ts_ms;
+  uint64_t last_seen_ms;
+};
+
+static struct relay_subpid_entry relay_subpid_cache[RELAY_SUBPID_CACHE_MAX];
+static pthread_mutex_t relay_subpid_lock = PTHREAD_MUTEX_INITIALIZER;
+
+pid_t
+relay_subpid_lookup (mach_port_t namespace, mach_port_t task)
+{
+  struct relay_subpid_entry *e;
+  unsigned i;
+  uint64_t now;
+
+  if (!MACH_PORT_VALID (task) || !MACH_PORT_VALID (namespace))
+    return 0;
+  now = relay_now_ms ();
+  pthread_mutex_lock (&relay_subpid_lock);
+  for (i = 0; i < RELAY_SUBPID_CACHE_MAX; i++)
+    {
+      e = &relay_subpid_cache[i];
+      if (e->task == task && e->namespace == namespace)
+	{
+	  pid_t r = 0;
+	  if (now - e->ts_ms < RELAY_SUBPID_TTL_MS)
+	    {
+	      e->last_seen_ms = now;
+	      r = e->pid_sub;
+	    }
+	  pthread_mutex_unlock (&relay_subpid_lock);
+	  return r;
+	}
+    }
+  pthread_mutex_unlock (&relay_subpid_lock);
+  return 0;
+}
+
+void
+relay_subpid_store (mach_port_t namespace, mach_port_t task, pid_t pid_sub)
+{
+  struct relay_subpid_entry *slot = NULL;
+  unsigned i;
+  uint64_t now;
+
+  if (!MACH_PORT_VALID (task) || !MACH_PORT_VALID (namespace)
+      || pid_sub <= 0)
+    return;
+  if (mach_port_mod_refs (mach_task_self (), task,
+			  MACH_PORT_RIGHT_SEND, +1) != 0)
+    return;
+  now = relay_now_ms ();
+  pthread_mutex_lock (&relay_subpid_lock);
+  /* Existing entry for this key? */
+  for (i = 0; i < RELAY_SUBPID_CACHE_MAX; i++)
+    if (relay_subpid_cache[i].task == task
+	&& relay_subpid_cache[i].namespace == namespace)
+      {
+	slot = &relay_subpid_cache[i];
+	break;
+      }
+  if (!slot)
+    {
+      for (i = 0; i < RELAY_SUBPID_CACHE_MAX; i++)
+	if (relay_subpid_cache[i].task == MACH_PORT_NULL)
+	  {
+	    slot = &relay_subpid_cache[i];
+	    break;
+	  }
+    }
+  if (!slot)
+    {
+      uint64_t oldest = UINT64_MAX;
+      for (i = 0; i < RELAY_SUBPID_CACHE_MAX; i++)
+	if (relay_subpid_cache[i].last_seen_ms < oldest)
+	  {
+	    oldest = relay_subpid_cache[i].last_seen_ms;
+	    slot = &relay_subpid_cache[i];
+	  }
+    }
+  if (slot->task != task || slot->namespace != namespace)
+    {
+      if (MACH_PORT_VALID (slot->task))
+	mach_port_deallocate (mach_task_self (), slot->task);
+      slot->namespace = namespace;
+      slot->task = task;
+    }
+  else
+    mach_port_deallocate (mach_task_self (), task);
+  slot->pid_sub = pid_sub;
+  slot->ts_ms = now;
+  slot->last_seen_ms = now;
+  pthread_mutex_unlock (&relay_subpid_lock);
+}
+
+void
+relay_subpid_evict_task (mach_port_t task)
+{
+  unsigned i;
+  pthread_mutex_lock (&relay_subpid_lock);
+  for (i = 0; i < RELAY_SUBPID_CACHE_MAX; i++)
+    if (relay_subpid_cache[i].task == task)
+      {
+	relay_subpid_cache[i].task = MACH_PORT_NULL;
+	relay_subpid_cache[i].namespace = MACH_PORT_NULL;
+	relay_subpid_cache[i].pid_sub = 0;
+      }
+  pthread_mutex_unlock (&relay_subpid_lock);
+}
+
 struct translate_arg
 {
   mach_port_t namespace;
@@ -1066,14 +1385,12 @@ translate_worker (void *argp)
   pthread_cond_destroy (&a->finished);
   pthread_mutex_destroy (&a->lock);
   free (a);
-  pthread_mutex_lock (&translate_workers_lock);
-  translate_workers_live--;
-  pthread_mutex_unlock (&translate_workers_lock);
   return NULL;
 }
 
 error_t
-namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
+namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
+			  const struct timespec *shared_deadline)
 {
   /* Cooldown circuit breaker (see proc.h). */
   if (relay_cooldown_tripped (namespace))
@@ -1137,8 +1454,9 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
       /* Bound the wait just past the watchdog's first interrupt
 	 (RELAY_TIMEOUT_SECS), so the common case still completes
 	 through the interrupt path with results in hand. */
-      clock_gettime (CLOCK_REALTIME, &deadline);
-      deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
+      /* Shared deadline: a chained caller (first leg + translate)
+	 bounds the whole chain by one window, not one per leg. */
+      relay_deadline_pick (shared_deadline, &deadline);
 
       pthread_mutex_lock (&a->lock);
       if (!abandon_wait (&a->done, &a->refs, &a->finished,
@@ -1246,6 +1564,11 @@ process_has_exited (struct proc *p)
   if (p->p_msgport)
     mach_port_deallocate (mach_task_self (), p->p_msgport);
   p->p_msgport = MACH_PORT_NULL;
+
+  /* Subpid cache: the task is dying, its subnamespace pid must
+     not be reused by a later cached lookup. */
+  if (MACH_PORT_VALID (p->p_task))
+    relay_subpid_evict_task (p->p_task);
 
   prociterate ((void (*) (struct proc *, void *))check_message_dying, p);
 
@@ -1724,9 +2047,6 @@ relay_send_thread (void *arg)
   pthread_cond_destroy (&a->finished);
   pthread_mutex_destroy (&a->lock);
   free (a);
-  pthread_mutex_lock (&translate_workers_lock);
-  translate_workers_live--;
-  pthread_mutex_unlock (&translate_workers_lock);
   return NULL;
 }
 

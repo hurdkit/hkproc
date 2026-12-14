@@ -175,9 +175,10 @@ getsid_worker (void *argp)
   error_t err = 0;
 
   RELAY_RPC (a->namespace, err,
-	     (err = proc_task2pid (a->namespace, a->task, &a->pid_sub),
+	     (err = relay_task2pid (a->namespace, a->task, &a->pid_sub),
 	      err = err ? err
-		: proc_getsid (a->namespace, a->pid_sub, &a->sid_sub)));
+		: RELAY_CHAIN_RETRY (a->namespace, a->task, a->pid_sub, err,
+				     proc_getsid (a->namespace, a->pid_sub, &a->sid_sub))));
   a->err = err;
 
   abandon_worker_finish (&a->done, &a->refs,
@@ -188,9 +189,6 @@ getsid_worker (void *argp)
   pthread_cond_destroy (&a->finished);
   pthread_mutex_destroy (&a->lock);
   free (a);
-  pthread_mutex_lock (&translate_workers_lock);
-  translate_workers_live--;
-  pthread_mutex_unlock (&translate_workers_lock);
   return NULL;
 }
 
@@ -201,7 +199,8 @@ getsid_worker (void *argp)
    *sid_out holds the SUB-namespace sid, still to be translated. */
 static error_t
 relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
-		       pid_t *sid_out)
+		       pid_t *sid_out,
+		       const struct timespec *shared_deadline)
 {
   /* Cooldown circuit breaker: a wedged home proc fails
      fast here instead of one 6s abandon per task. */
@@ -220,8 +219,9 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
     {
       pid_t pid_sub = 0, sid_sub = 0;
       RELAY_RPC (namespace, err,
-		 (err = proc_task2pid (namespace, task, &pid_sub),
-		  err = err ? err : proc_getsid (namespace, pid_sub, &sid_sub)));
+		 (err = relay_task2pid (namespace, task, &pid_sub),
+		  err = err ? err : RELAY_CHAIN_RETRY (namespace, task, pid_sub, err,
+						       proc_getsid (namespace, pid_sub, &sid_sub))));
       if (!err)
 	*sid_out = sid_sub;
       relay_cooldown_resolve_result (namespace, err);
@@ -245,8 +245,9 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
     {
       pid_t pid_sub = 0, sid_sub = 0;
       RELAY_RPC (namespace, err,
-		 (err = proc_task2pid (namespace, task, &pid_sub),
-		  err = err ? err : proc_getsid (namespace, pid_sub, &sid_sub)));
+		 (err = relay_task2pid (namespace, task, &pid_sub),
+		  err = err ? err : RELAY_CHAIN_RETRY (namespace, task, pid_sub, err,
+						       proc_getsid (namespace, pid_sub, &sid_sub))));
       if (!err)
 	*sid_out = sid_sub;
       mach_port_deallocate (mach_task_self (), a->namespace);
@@ -259,8 +260,7 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
       return err;
     }
 
-  clock_gettime (CLOCK_REALTIME, &deadline);
-  deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
+    relay_deadline_pick (shared_deadline, &deadline);
 
   pthread_mutex_lock (&a->lock);
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
@@ -303,18 +303,21 @@ S_proc_getsid (struct proc *callerp,
 	 translate (which also expects it unlocked). */
       error_t err;
       pid_t sid_sub;
+      struct timespec chain_deadline;
+      relay_deadline_init (&chain_deadline);
 
       /* Release global lock while talking to the other proc server.  */
       pthread_mutex_unlock (&global_lock);
 
       err = relay_getsid_firstleg (p->p_task_namespace, p->p_task,
-				   &sid_sub);
+				   &sid_sub, &chain_deadline);
       if (! err)
 	{
 	  /* First leg returned with global_lock held; translate
 	     expects it unlocked. */
 	  pthread_mutex_unlock (&global_lock);
-	  err = namespace_translate_pids (p->p_task_namespace, &sid_sub, 1);
+	  err = namespace_translate_pids (p->p_task_namespace, &sid_sub, 1,
+					  &chain_deadline);
 	  if (! err)
 	    {
 	      *sid = sid_sub;
@@ -364,17 +367,17 @@ pidarray_worker (void *argp)
   error_t err = 0;
 
   RELAY_RPC (a->namespace, err,
-	     (err = proc_task2pid (a->namespace, a->task, &a->pid_sub),
+	     (err = relay_task2pid (a->namespace, a->task, &a->pid_sub),
 	      err = err ? err
-		: (a->which == PA_SESSIONPIDS
+		: RELAY_CHAIN_RETRY (a->namespace, a->task, a->pid_sub, err,
+		  (a->which == PA_SESSIONPIDS
 		   ? proc_getsessionpids (a->namespace, a->pid_sub,
 					  &a->arr, &a->n)
 		   : a->which == PA_SESSIONPGIDS
 		     ? proc_getsessionpgids (a->namespace, a->pid_sub,
 					     &a->arr, &a->n)
 		     : proc_getpgrppids (a->namespace, a->pid_sub,
-					 &a->arr, &a->n))));
-  a->err = err;
+					 &a->arr, &a->n)))));
 
   abandon_worker_finish (&a->done, &a->refs,
   			 &a->finished, &a->lock);
@@ -387,9 +390,6 @@ pidarray_worker (void *argp)
   pthread_cond_destroy (&a->finished);
   pthread_mutex_destroy (&a->lock);
   free (a);
-  pthread_mutex_lock (&translate_workers_lock);
-  translate_workers_live--;
-  pthread_mutex_unlock (&translate_workers_lock);
   return NULL;
 }
 
@@ -401,7 +401,8 @@ pidarray_worker (void *argp)
    so the local fallback sees its original buffer. */
 static error_t
 relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
-		pid_t **arr_out, mach_msg_type_number_t *n_out)
+		pid_t **arr_out, mach_msg_type_number_t *n_out,
+		const struct timespec *shared_deadline)
 {
   /* Cooldown circuit breaker: a wedged home proc fails
      fast here instead of one 6s abandon per task. */
@@ -424,13 +425,14 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
       pid_t *arr = NULL;
       mach_msg_type_number_t n = 0;
       RELAY_RPC (namespace, err,
-		 (err = proc_task2pid (namespace, task, &pid_sub),
+		 (err = relay_task2pid (namespace, task, &pid_sub),
 		  err = err ? err
-		    : (which == PA_SESSIONPIDS
+		    : RELAY_CHAIN_RETRY (namespace, task, pid_sub, err,
+		      (which == PA_SESSIONPIDS
 		       ? proc_getsessionpids (namespace, pid_sub, &arr, &n)
 		       : which == PA_SESSIONPGIDS
 			 ? proc_getsessionpgids (namespace, pid_sub, &arr, &n)
-			 : proc_getpgrppids (namespace, pid_sub, &arr, &n))));
+			 : proc_getpgrppids (namespace, pid_sub, &arr, &n)))));
       if (!err)
 	{ *arr_out = arr; *n_out = n; }
       else if (arr)
@@ -461,13 +463,14 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
       pid_t *arr = NULL;
       mach_msg_type_number_t n = 0;
       RELAY_RPC (namespace, err,
-		 (err = proc_task2pid (namespace, task, &pid_sub),
+		 (err = relay_task2pid (namespace, task, &pid_sub),
 		  err = err ? err
-		    : (which == PA_SESSIONPIDS
+		    : RELAY_CHAIN_RETRY (namespace, task, pid_sub, err,
+		      (which == PA_SESSIONPIDS
 		       ? proc_getsessionpids (namespace, pid_sub, &arr, &n)
 		       : which == PA_SESSIONPGIDS
 			 ? proc_getsessionpgids (namespace, pid_sub, &arr, &n)
-			 : proc_getpgrppids (namespace, pid_sub, &arr, &n))));
+			 : proc_getpgrppids (namespace, pid_sub, &arr, &n)))));
       if (!err)
 	{ *arr_out = arr; *n_out = n; }
       else if (arr)
@@ -483,8 +486,7 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
       return err;
     }
 
-  clock_gettime (CLOCK_REALTIME, &deadline);
-  deadline.tv_sec += RELAY_TIMEOUT_SECS + 1;
+    relay_deadline_pick (shared_deadline, &deadline);
 
   pthread_mutex_lock (&a->lock);
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
@@ -536,14 +538,16 @@ S_proc_getsessionpids (struct proc *callerp,
       pid_t *relay_arr = NULL;
       mach_msg_type_number_t relay_n = 0;
 
+      struct timespec chain_deadline;
+      relay_deadline_init (&chain_deadline);
       pthread_mutex_unlock (&global_lock);
       err = relay_pidarray (p->p_task_namespace, p->p_task,
-			    PA_SESSIONPIDS, &relay_arr, &relay_n);
+			    PA_SESSIONPIDS, &relay_arr, &relay_n, &chain_deadline);
       if (! err)
 	{
 	  pthread_mutex_unlock (&global_lock);
 	  err = namespace_translate_pids (p->p_task_namespace,
-					  relay_arr, relay_n);
+					  relay_arr, relay_n, &chain_deadline);
 	}
       if (! err)
 	{
@@ -612,14 +616,16 @@ S_proc_getsessionpgids (struct proc *callerp,
       pid_t *relay_arr = NULL;
       mach_msg_type_number_t relay_n = 0;
 
+      struct timespec chain_deadline;
+      relay_deadline_init (&chain_deadline);
       pthread_mutex_unlock (&global_lock);
       err = relay_pidarray (p->p_task_namespace, p->p_task,
-			    PA_SESSIONPGIDS, &relay_arr, &relay_n);
+			    PA_SESSIONPGIDS, &relay_arr, &relay_n, &chain_deadline);
       if (! err)
 	{
 	  pthread_mutex_unlock (&global_lock);
 	  err = namespace_translate_pids (p->p_task_namespace,
-					  relay_arr, relay_n);
+					  relay_arr, relay_n, &chain_deadline);
 	}
       if (! err)
 	{
@@ -682,14 +688,16 @@ S_proc_getpgrppids (struct proc *callerp,
       pid_t *relay_arr = NULL;
       mach_msg_type_number_t relay_n = 0;
 
+      struct timespec chain_deadline;
+      relay_deadline_init (&chain_deadline);
       pthread_mutex_unlock (&global_lock);
       err = relay_pidarray (p->p_task_namespace, p->p_task,
-			    PA_PGRPPIDS, &relay_arr, &relay_n);
+			    PA_PGRPPIDS, &relay_arr, &relay_n, &chain_deadline);
       if (! err)
 	{
 	  pthread_mutex_unlock (&global_lock);
 	  err = namespace_translate_pids (p->p_task_namespace,
-					  relay_arr, relay_n);
+					  relay_arr, relay_n, &chain_deadline);
 	}
       if (! err)
 	{
