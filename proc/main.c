@@ -36,7 +36,10 @@
 #include "proc.h"
 #include "gnumach_U.h"
 
-const char *argp_program_version = STANDARD_HURD_VERSION (proc);
+/* The (hkproc) suffix discriminates this build from stock proc:
+   subhurd-init file-probes /hurd/proc for it to record the flavour
+   that subhurd-top gates relay inspection on. */
+const char *argp_program_version = STANDARD_HURD_VERSION (proc) " (hkproc)";
 
 #include "process_S.h"
 #include "../libports/interrupt_S.h"
