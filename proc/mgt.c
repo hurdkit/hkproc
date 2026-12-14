@@ -1075,6 +1075,12 @@ translate_worker (void *argp)
 error_t
 namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
 {
+  /* Cooldown circuit breaker (see proc.h). */
+  if (relay_cooldown_tripped (namespace))
+    {
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
   struct translate_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
@@ -1141,6 +1147,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
 	     any rights it eventually obtains (including the namespace
 	     ref) and drops the cap count.  Report a timeout so
 	     callers take their fallback path. */
+	  relay_cooldown_note_timeout (namespace);
 	  pthread_mutex_unlock (&a->lock);
 	  pthread_mutex_lock (&global_lock);
 	  return ETIMEDOUT;
@@ -1149,6 +1156,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len)
 	 arg; zero each consumed slot so the worker's cleanup does
 	 not deallocate a second time. */
       pthread_mutex_unlock (&a->lock);
+      relay_cooldown_note_success (namespace);
     }
 
   pthread_mutex_lock (&global_lock);

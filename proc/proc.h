@@ -261,6 +261,44 @@ extern pthread_mutex_t translate_workers_lock;
 extern int translate_workers_live;
 #define ABANDON_MAX_WORKERS 8
 
+/* Per-namespace relay cooldown (circuit breaker): a whole census
+   fans out into one abandon-bounded relay per task (getprocinfo,
+   args/env, ...) against the SAME home proc.  Each leg alone
+   times out after RELAY_TIMEOUT_SECS+1, but 200 legs times 6 s is
+   still unbounded for the caller (measured: wedged census never
+   returns, workers pile to the cap and run inline past it).  So
+   the first abandon against a namespace opens a cooldown window:
+   further relays to that namespace fail fast with
+   RELAY_COOLDOWN_ERR (callers fall back locally) until the
+   window expires and one probe leg is let through.  Keyed by the
+   namespace port NAME here: rights are per-process, names are
+   stable for the namespace's lifetime in this proc, and a dead
+   namespace's entries simply expire unused (bounded table). */
+#define RELAY_COOLDOWN_SECS 30
+#define RELAY_COOLDOWN_ERR ETIMEDOUT
+#define RELAY_COOLDOWN_MAX 64
+
+/* Pure cooldown verdicts (host-testable without Mach): given
+   NOW_MS, the stored OPEN_UNTIL (0 = closed) and PROBE_IN_FLIGHT,
+   decide whether a relay may proceed and the state to store.
+   Open and not expired: refuse, state unchanged.  Open and
+   expired with no probe out: admit ONE probe (mark in flight).
+   Probe resolved ok: close (open_until=0, probe=0).  Probe
+   resolved failed: re-open for another window. */
+struct relay_cooldown_state
+{
+  uint64_t open_until_ms;
+  int probe_in_flight;
+};
+
+bool relay_cooldown_admit (struct relay_cooldown_state *st,
+			   uint64_t now_ms);
+void relay_cooldown_resolve (struct relay_cooldown_state *st,
+			     uint64_t now_ms, bool ok);
+bool relay_cooldown_tripped (mach_port_t namespace);
+void relay_cooldown_note_timeout (mach_port_t namespace);
+void relay_cooldown_note_success (mach_port_t namespace);
+
 /* Shared abandon-wait tail for every relay_* helper: with LOCK
    held, wait until *DONE or DEADLINE.  EINTR retries against the
    same absolute deadline, so only a real timeout abandons (never

@@ -171,6 +171,124 @@ relay_now_ms (void)
   return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
 }
 
+/* --- per-namespace relay cooldown (see proc.h) --- */
+
+bool
+relay_cooldown_admit (struct relay_cooldown_state *st, uint64_t now_ms)
+{
+  if (st->open_until_ms == 0)
+    return true;
+  if (now_ms < st->open_until_ms)
+    return false;
+  if (st->probe_in_flight)
+    return false;
+  st->probe_in_flight = 1;
+  return true;
+}
+
+void
+relay_cooldown_resolve (struct relay_cooldown_state *st, uint64_t now_ms,
+			bool ok)
+{
+  st->probe_in_flight = 0;
+  if (ok)
+    st->open_until_ms = 0;
+  else
+    st->open_until_ms = now_ms + (uint64_t) RELAY_COOLDOWN_SECS * 1000;
+}
+
+struct relay_cooldown_entry
+{
+  mach_port_t namespace;
+  struct relay_cooldown_state st;
+  uint64_t last_seen_ms;
+};
+
+static struct relay_cooldown_entry relay_cooldowns[RELAY_COOLDOWN_MAX];
+static pthread_mutex_t relay_cooldowns_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t
+relay_cooldown_now_ms (void)
+{
+  return relay_now_ms ();
+}
+
+static struct relay_cooldown_entry *
+relay_cooldown_find (mach_port_t namespace, uint64_t now_ms, bool create)
+{
+  struct relay_cooldown_entry *slot = NULL;
+  unsigned i;
+
+  for (i = 0; i < RELAY_COOLDOWN_MAX; i++)
+    if (relay_cooldowns[i].namespace == namespace)
+      {
+	relay_cooldowns[i].last_seen_ms = now_ms;
+	return &relay_cooldowns[i];
+      }
+  if (!create)
+    return NULL;
+  /* Free slot first, else evict the least recently seen. */
+  for (i = 0; i < RELAY_COOLDOWN_MAX; i++)
+    if (relay_cooldowns[i].namespace == MACH_PORT_NULL)
+      {
+	slot = &relay_cooldowns[i];
+	break;
+      }
+  if (!slot)
+    {
+      uint64_t oldest = UINT64_MAX;
+      for (i = 0; i < RELAY_COOLDOWN_MAX; i++)
+	if (relay_cooldowns[i].last_seen_ms < oldest)
+	  {
+	    oldest = relay_cooldowns[i].last_seen_ms;
+	    slot = &relay_cooldowns[i];
+	  }
+    }
+  slot->namespace = namespace;
+  slot->st.open_until_ms = 0;
+  slot->st.probe_in_flight = 0;
+  slot->last_seen_ms = now_ms;
+  return slot;
+}
+
+bool
+relay_cooldown_tripped (mach_port_t namespace)
+{
+  struct relay_cooldown_entry *e;
+  bool admit;
+
+  pthread_mutex_lock (&relay_cooldowns_lock);
+  e = relay_cooldown_find (namespace, relay_cooldown_now_ms (), true);
+  admit = relay_cooldown_admit (&e->st, relay_cooldown_now_ms ());
+  pthread_mutex_unlock (&relay_cooldowns_lock);
+  return !admit;
+}
+
+void
+relay_cooldown_note_timeout (mach_port_t namespace)
+{
+  struct relay_cooldown_entry *e;
+  uint64_t now;
+
+  pthread_mutex_lock (&relay_cooldowns_lock);
+  now = relay_cooldown_now_ms ();
+  e = relay_cooldown_find (namespace, now, true);
+  relay_cooldown_resolve (&e->st, now, false);
+  pthread_mutex_unlock (&relay_cooldowns_lock);
+}
+
+void
+relay_cooldown_note_success (mach_port_t namespace)
+{
+  struct relay_cooldown_entry *e;
+
+  pthread_mutex_lock (&relay_cooldowns_lock);
+  e = relay_cooldown_find (namespace, relay_cooldown_now_ms (), false);
+  if (e && e->st.probe_in_flight)
+    relay_cooldown_resolve (&e->st, relay_cooldown_now_ms (), true);
+  pthread_mutex_unlock (&relay_cooldowns_lock);
+}
+
 static void *
 relay_signaller (void *arg)
 {

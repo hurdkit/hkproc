@@ -167,6 +167,13 @@ static error_t
 relay_task2proc (mach_port_t namespace, mach_port_t task,
 		 mach_port_t *outproc_out)
 {
+  /* Cooldown circuit breaker: a wedged home proc fails
+     fast here instead of one 6s abandon per task. */
+  if (relay_cooldown_tripped (namespace))
+    {
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
   struct task2proc_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
@@ -222,11 +229,13 @@ relay_task2proc (mach_port_t namespace, mach_port_t task,
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
                         &a->lock, &deadline))
     {
+      relay_cooldown_note_timeout (namespace);
       pthread_mutex_unlock (&a->lock);
       pthread_mutex_lock (&global_lock);
       return ETIMEDOUT;
     }
   err = a->err;
+  if (!err) relay_cooldown_note_success (namespace);
   if (!err)
     {
       *outproc_out = a->outproc;
@@ -593,6 +602,13 @@ static error_t
 relay_strarray (mach_port_t namespace, mach_port_t task, int which,
 		data_t *buf_out, mach_msg_type_number_t *len_out)
 {
+  /* Cooldown circuit breaker: a wedged home proc fails
+     fast here instead of one 6s abandon per task. */
+  if (relay_cooldown_tripped (namespace))
+    {
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
   struct strarray_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
@@ -663,11 +679,13 @@ relay_strarray (mach_port_t namespace, mach_port_t task, int which,
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
                         &a->lock, &deadline))
     {
+      relay_cooldown_note_timeout (namespace);
       pthread_mutex_unlock (&a->lock);
       pthread_mutex_lock (&global_lock);
       return ETIMEDOUT;
     }
   err = a->err;
+  if (!err) relay_cooldown_note_success (namespace);
   if (!err)
     {
       *buf_out = a->buf;
@@ -864,6 +882,13 @@ relay_procinfo (mach_port_t namespace, mach_port_t task, int *flags_io,
 		task_t *t_ppid_out, task_t *t_pgrp_out,
 		task_t *t_session_out, task_t *t_logincollection_out)
 {
+  /* Cooldown circuit breaker: a wedged home proc fails
+     fast here instead of one 6s abandon per task. */
+  if (relay_cooldown_tripped (namespace))
+    {
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
   struct procinfo_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
@@ -987,11 +1012,13 @@ relay_procinfo (mach_port_t namespace, mach_port_t task, int *flags_io,
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
                         &a->lock, &deadline))
     {
+      relay_cooldown_note_timeout (namespace);
       pthread_mutex_unlock (&a->lock);
       pthread_mutex_lock (&global_lock);
       return ETIMEDOUT;
     }
   err = a->err;
+  if (!err) relay_cooldown_note_success (namespace);
   if (!err)
     {
       *flags_io = a->flags;
@@ -1495,6 +1522,13 @@ static error_t
 relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
 			pid_t *leader_out)
 {
+  /* Cooldown circuit breaker: a wedged home proc fails
+     fast here instead of one 6s abandon per task. */
+  if (relay_cooldown_tripped (namespace))
+    {
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
   struct loginid_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
@@ -1546,11 +1580,13 @@ relay_loginid_firstleg (mach_port_t namespace, mach_port_t task,
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
                         &a->lock, &deadline))
     {
+      relay_cooldown_note_timeout (namespace);
       pthread_mutex_unlock (&a->lock);
       pthread_mutex_lock (&global_lock);
       return ETIMEDOUT;
     }
   err = a->err;
+  if (!err) relay_cooldown_note_success (namespace);
   if (!err)
     *leader_out = a->leader_sub;
   a->refs = 0;
@@ -1564,6 +1600,13 @@ static error_t
 relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
 			  pid_t **arr_out, mach_msg_type_number_t *n_out)
 {
+  /* Cooldown circuit breaker: a wedged home proc fails
+     fast here instead of one 6s abandon per task. */
+  if (relay_cooldown_tripped (namespace))
+    {
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
   struct loginpids_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
@@ -1626,11 +1669,13 @@ relay_loginpids_firstleg (mach_port_t namespace, mach_port_t task,
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
                         &a->lock, &deadline))
     {
+      relay_cooldown_note_timeout (namespace);
       pthread_mutex_unlock (&a->lock);
       pthread_mutex_lock (&global_lock);
       return ETIMEDOUT;
     }
   err = a->err;
+  if (!err) relay_cooldown_note_success (namespace);
   if (!err)
     {
       *arr_out = a->arr;

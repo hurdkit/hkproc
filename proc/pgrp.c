@@ -203,6 +203,13 @@ static error_t
 relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
 		       pid_t *sid_out)
 {
+  /* Cooldown circuit breaker: a wedged home proc fails
+     fast here instead of one 6s abandon per task. */
+  if (relay_cooldown_tripped (namespace))
+    {
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
   struct getsid_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
@@ -257,11 +264,13 @@ relay_getsid_firstleg (mach_port_t namespace, mach_port_t task,
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
                         &a->lock, &deadline))
     {
+      relay_cooldown_note_timeout (namespace);
       pthread_mutex_unlock (&a->lock);
       pthread_mutex_lock (&global_lock);
       return ETIMEDOUT;
     }
   err = a->err;
+  if (!err) relay_cooldown_note_success (namespace);
   if (!err)
     *sid_out = a->sid_sub;
   a->refs = 0;
@@ -392,6 +401,13 @@ static error_t
 relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
 		pid_t **arr_out, mach_msg_type_number_t *n_out)
 {
+  /* Cooldown circuit breaker: a wedged home proc fails
+     fast here instead of one 6s abandon per task. */
+  if (relay_cooldown_tripped (namespace))
+    {
+      pthread_mutex_lock (&global_lock);
+      return RELAY_COOLDOWN_ERR;
+    }
   struct pidarray_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
@@ -470,11 +486,13 @@ relay_pidarray (mach_port_t namespace, mach_port_t task, int which,
   if (!abandon_wait (&a->done, &a->refs, &a->finished,
                         &a->lock, &deadline))
     {
+      relay_cooldown_note_timeout (namespace);
       pthread_mutex_unlock (&a->lock);
       pthread_mutex_lock (&global_lock);
       return ETIMEDOUT;
     }
   err = a->err;
+  if (!err) relay_cooldown_note_success (namespace);
   if (!err)
     {
       *arr_out = a->arr;

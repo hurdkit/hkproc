@@ -52,9 +52,22 @@ LIBS = -lpthread -lhurduser -lmachuser -lports -lihash -lshouldbeinlibc
 
 TARGET = $(BUILD_DIR)/proc
 
-.PHONY: all clean
+.PHONY: all clean test
 
 all: $(TARGET)
+
+# Host test for the pure relay-cooldown verdicts.  The .inc snippet
+# is regenerated from proc/main.c on every run so the test always
+# exercises the production predicates, never a hand copy.
+test: tests/cooldown-pure.inc
+	$(HOSTCC) $(HOSTCFLAGS) -Itests -o build/test-cooldown tests/test-cooldown.c
+	./build/test-cooldown
+
+tests/cooldown-pure.inc: proc/main.c
+	python3 -c "import re;s=open('proc/main.c').read();f=lambda n:re.search(r'\n(?:bool|void)\n'+n+r' \(.*?\{.*?\n\}\n',s,re.S).group(0).strip('\n');open('tests/cooldown-pure.inc','w').write(f('relay_cooldown_admit')+'\n\n'+f('relay_cooldown_resolve')+'\n')"
+
+HOSTCC ?= cc
+HOSTCFLAGS ?= -O2 -g -Wall -Wextra
 
 $(BUILD_DIR)/%.o: $(TSRCDIR)/%.c $(SRV_H) $(USR_H) $(MIGDIR)/gnumach_U.h \
     libports/interrupt_S.h libports/notify_S.h $(MIGDIR)/mutated_ourmsg_U.h $(MIGDIR)/version.h
