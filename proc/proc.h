@@ -619,10 +619,10 @@ proc_ref_revalidate (struct proc_ref *r, mach_port_t task)
     pthread_mutex_unlock (&global_lock);				\
     relay_err_ = (CALL);						\
     ERRVAR = relay_err_;						\
-    if (!relay_err_)							\
+    if (relay_err_)							\
+      { REVALIDATE; FALLBACK; }						\
+    else								\
       { SUCC; }								\
-    REVALIDATE;								\
-    FALLBACK;								\
   } while (0)
 
 void process_has_exited (struct proc *);
