@@ -339,8 +339,9 @@ relay_watchdog_thread (void *arg)
 
       nanosleep (&pause, NULL);
       now = relay_now_ms ();
-      /* Reap finished pool jobs (and scratch the queue) on the
-	 same 50 ms tick; cheap when idle. */
+      /* Reap finished pool jobs on the same 50 ms tick (submit
+	 also reaps opportunistically; this bounds wrappers even
+	 between submits).  Cheap when idle. */
       relay_cleanup_pending ();
       /* Collect under the lock (no allocation, no thread
 	 creation, no RPC): spawn outside it below.  Only the TOP

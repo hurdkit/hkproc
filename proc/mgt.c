@@ -1085,6 +1085,12 @@ relay_pool_submit (void *(*fn) (void *), void *arg)
   struct relay_job *j;
   bool queued = false;
 
+  /* Opportunistic reap: completed wrappers are normally freed by
+     the watchdog tick, but bounding their accumulation must not
+     depend on that thread (it can fail to spawn).  One lock +
+     list walk per submit; empty when idle. */
+  relay_cleanup_pending ();
+
   /* Cap check first (under the pool lock): past the cap the
      caller runs inline, exactly as the old per-job spawn did.
      Checking before malloc/allocation avoids consuming the
@@ -1155,11 +1161,22 @@ relay_pool_submit (void *(*fn) (void *), void *arg)
       /* No thread can ever run this job: unlink, free, tell the
 	 caller to run inline (existing fallback) rather than
 	 waiting out the abandon deadline for a worker that does
-	 not exist. */
-      if (relay_pool_queue_head == j)
-	relay_pool_queue_head = NULL;
-      if (relay_pool_queue_tail == j)
-	relay_pool_queue_tail = NULL;
+	 not exist.  Unlink by predecessor walk so a queued tail
+	 job with predecessors cannot orphan the chain. */
+      struct relay_job **link = &relay_pool_queue_head;
+      while (*link && *link != j)
+	link = &(*link)->next;
+      if (*link == j)
+	{
+	  *link = j->next;
+	  if (relay_pool_queue_tail == j)
+	    {
+	      relay_pool_queue_tail = NULL;
+	      for (struct relay_job *q = relay_pool_queue_head; q; q = q->next)
+		if (!q->next)
+		  relay_pool_queue_tail = q;
+	    }
+	}
       pthread_mutex_unlock (&relay_pool_lock);
       free (j);
       return false;
@@ -1371,7 +1388,7 @@ relay_task_then_leg (mach_port_t namespace, mach_port_t task,
 
 struct relay_subpid_entry
 {
-  mach_port_t namespace;
+  mach_port_t namespace;	/* send ref owned by cache */
   mach_port_t task;		/* send ref owned by cache */
   pid_t pid_sub;
   uint64_t ts_ms;
@@ -1421,9 +1438,19 @@ relay_subpid_store (mach_port_t namespace, mach_port_t task, pid_t pid_sub)
   if (!MACH_PORT_VALID (task) || !MACH_PORT_VALID (namespace)
       || pid_sub <= 0)
     return;
-  if (mach_port_mod_refs (mach_task_self (), task,
+  /* Hold both names: the task ref keeps the task key from
+     recycling, the namespace ref keeps the namespace key from
+     recycling under a stale entry.  Namespace first so a
+     failure leaves nothing taken. */
+  if (mach_port_mod_refs (mach_task_self (), namespace,
 			  MACH_PORT_RIGHT_SEND, +1) != 0)
     return;
+  if (mach_port_mod_refs (mach_task_self (), task,
+			  MACH_PORT_RIGHT_SEND, +1) != 0)
+    {
+      mach_port_deallocate (mach_task_self (), namespace);
+      return;
+    }
   now = relay_now_ms ();
   pthread_mutex_lock (&relay_subpid_lock);
   /* Existing entry for this key? */
@@ -1457,11 +1484,16 @@ relay_subpid_store (mach_port_t namespace, mach_port_t task, pid_t pid_sub)
     {
       if (MACH_PORT_VALID (slot->task))
 	mach_port_deallocate (mach_task_self (), slot->task);
+      if (MACH_PORT_VALID (slot->namespace))
+	mach_port_deallocate (mach_task_self (), slot->namespace);
       slot->namespace = namespace;
       slot->task = task;
     }
   else
-    mach_port_deallocate (mach_task_self (), task);
+    {
+      mach_port_deallocate (mach_task_self (), task);
+      mach_port_deallocate (mach_task_self (), namespace);
+    }
   slot->pid_sub = pid_sub;
   slot->ts_ms = now;
   slot->last_seen_ms = now;
@@ -1476,12 +1508,16 @@ relay_subpid_evict_task (mach_port_t task)
   for (i = 0; i < RELAY_SUBPID_CACHE_MAX; i++)
     if (relay_subpid_cache[i].task == task)
       {
-	/* Drop the cache's own send ref: the entry owned a +1 at
-	   store time, and clearing the key without deallocating
-	   leaked one right per evicted task (exit path churn). */
+	/* Drop the cache's own send refs: the entry owned a +1 on
+	   each at store time, and clearing the key without
+	   deallocating leaked one right per evicted task (exit
+	   path churn). */
 	if (MACH_PORT_VALID (relay_subpid_cache[i].task))
 	  mach_port_deallocate (mach_task_self (),
 				relay_subpid_cache[i].task);
+	if (MACH_PORT_VALID (relay_subpid_cache[i].namespace))
+	  mach_port_deallocate (mach_task_self (),
+				relay_subpid_cache[i].namespace);
 	relay_subpid_cache[i].task = MACH_PORT_NULL;
 	relay_subpid_cache[i].namespace = MACH_PORT_NULL;
 	relay_subpid_cache[i].pid_sub = 0;
@@ -1557,7 +1593,7 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
   struct translate_arg *a = malloc (sizeof *a);
   struct timespec deadline;
   pthread_t worker;
-  error_t err;
+  error_t err = 0;
 
   if (a == NULL)
     {
@@ -1633,12 +1669,15 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
       /* Done: results are ours to copy while refs still pins the
 	 arg; zero each consumed slot so the worker's cleanup does
 	 not deallocate a second time.  a->err carries the first
-	 pid2task failure (ETIMEDOUT when the watchdog fired): the
+	 pid2task failure (ETIMEDOUT when the watchdog fired): read
+	 it under a->lock (the worker cannot rewrite it after
+	 publish, but the lock makes that ordering explicit).  The
 	 shared tail below maps the resolved prefix, fills the rest
-	 with -1, and returns a->err==ETIMEDOUT so chained callers
-	 take their fallback instead of trusting a partial batch. */
+	 with -1, and returns ETIMEDOUT so chained callers take
+	 their fallback instead of trusting a partial batch. */
+      err = a->err;
       pthread_mutex_unlock (&a->lock);
-      relay_cooldown_resolve_result (namespace, a->err);
+      relay_cooldown_resolve_result (namespace, err);
     }
 
   pthread_mutex_lock (&global_lock);
@@ -1659,7 +1698,8 @@ namespace_translate_pids (mach_port_t namespace, pid_t *pids, size_t pids_len,
   }
   /* Capture before release: a spawned worker frees a as soon as
      it observes refs==0 below. */
-  err = a->err;
+  if (!spawned)
+    err = a->err;
 
   /* Release the waiter's ref; a spawned worker frees the arg once
      it observes refs==0 (after done, it is only waiting for this). */
@@ -2428,23 +2468,46 @@ S_mach_notify_new_task (struct port_info *notify,
 	     runs on a pool thread; on timeout it is abandoned with
 	     its rights, and the loop's retry/drop logic takes the
 	     synthetic error.  global_lock is dropped around the wait
-	     (up to RELAY_TIMEOUT_SECS per attempt): the namespace
-	     port stays valid via the sender's own +1, and childp is
-	     revalidated before any further use on return. */
+	     (up to RELAY_TIMEOUT_SECS per attempt): payload refs on
+	     both records keep them alive across the unlock, the
+	     namespace port stays valid via the sender's own +1, and
+	     both records are revalidated zombie-aware on return
+	     (a just-died child must still deliver its deferred
+	     parent alert, never look simply "gone").  A duplicate
+	     notification racing in here relays a second time; the
+	     home proc tolerates it (EBUSY), and all record mutation
+	     above happened under global_lock before this unlock. */
 	  {
 	    mach_port_t ns = childp->p_task_namespace;
+	    ports_port_ref (childp);
+	    ports_port_ref (parentp);
 	    pthread_mutex_unlock (&global_lock);
 	    err = relay_send_bounded (ns, task, parent);
 	    pthread_mutex_lock (&global_lock);
-	    childp = task_find_nocreate (task);
-	    if (!childp)
-	      {
-		/* Record died during the send (exit path owns
-		   teardown; the notification may already have
-		   landed via the sender thread).  TASK/PARENT
-		   rights are the demuxer's to consume on return. */
-		return 0;
-	      }
+	    {
+	      /* Payload refs above keep both records alive across
+		 the unlock, so a same-pointer hash hit is the same
+		 record (possibly zombie: still deliver its alert);
+		 NULL means complete_exit already removed it. */
+	      struct proc *live_child = task_find_allow_zombie (task);
+	      struct proc *live_parent = task_find_allow_zombie (parent);
+	      if (live_child && live_child->p_dead
+		  && live_child->p_alert_pending)
+		alert_parent_if_pending (live_child);
+	      ports_port_deref (childp);
+	      ports_port_deref (parentp);
+	      if (!live_child || !live_parent)
+		{
+		  /* Record(s) completed exit during the send (exit
+		     path owns teardown; the notification may already
+		     have landed via the abandoned sender thread).
+		     TASK/PARENT rights are the demuxer's to consume
+		     on return. */
+		  return 0;
+		}
+	      childp = live_child;
+	      parentp = live_parent;
+	    }
 	  }
 	  if (!err)
 	    return 0;
