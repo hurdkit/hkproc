@@ -324,12 +324,12 @@ static void *
 relay_watchdog_thread (void *arg)
 {
   (void) arg;
-  /* Jobs are watchdog-thread scratch only; keep the 4096-entry
-     array off the (small, default-stack) thread stack.  BSS,
-     sized to the slot table: one job max per slot per tick by
-     construction (only the top level is collected), so njobs
+  /* Jobs are watchdog-thread scratch only; keep the array off
+     the (small, default-stack) thread stack.  BSS, sized to the
+     whole slot table (slots x depth levels): one job max per
+     bracket per tick (signalled is set at collect), so njobs
      cannot overflow it.  Mirrors layer_hurd.c:285. */
-  static struct relay_signal_arg jobs[RELAY_NSLOTS];
+  static struct relay_signal_arg jobs[RELAY_NSLOTS * RELAY_MAX_DEPTH];
   for (;;)
     {
       struct timespec pause = { 0, 50 * 1000 * 1000 }; /* 50 ms */
@@ -344,18 +344,18 @@ relay_watchdog_thread (void *arg)
 	 between submits).  Cheap when idle. */
       relay_cleanup_pending ();
       /* Collect under the lock (no allocation, no thread
-	 creation, no RPC): spawn outside it below.  Only the TOP
-	 level of each slot is checked per tick.  That is adequate
-	 because no current BODY nests brackets; a wedged outer
-	 bracket with a live inner one delays the outer interrupt
-	 until the inner closes. */
+	 creation, no RPC): spawn outside it below.  Every level
+	 of every slot is checked per tick (4096*8 compares per
+	 50 ms is negligible), so correctness does not depend on
+	 the current no-nesting invariant: a wedged outer bracket
+	 is interrupted even while an inner bracket is live. */
       pthread_mutex_lock (&relay_slots_lock);
       for (i = 0; i < RELAY_NSLOTS; i++)
 	{
 	  struct relay_slot *s = &relay_slots[i];
-	  if (s->depth > 0)
+	  unsigned lvl;
+	  for (lvl = 0; lvl < s->depth; lvl++)
 	    {
-	      unsigned lvl = s->depth - 1;
 	      if (s->deadlines[lvl] && !s->signalled[lvl]
 		  && now >= s->deadlines[lvl]
 		  && MACH_PORT_VALID (s->ports[lvl]))
