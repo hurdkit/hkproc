@@ -571,6 +571,25 @@ relay_end (bool pushed, error_t err)
   return timed_out ? ETIMEDOUT : err;
 }
 
+#define PROC_PRIORITY 2
+
+/* Map errors that mean we lack privileged ports in an unprivileged
+   subhurd, or that the boot server rejects the priority RPCs, to EPERM.  */
+static error_t
+priority_permission_error (error_t err)
+{
+  switch (err)
+    {
+    case KERN_INVALID_ARGUMENT:
+    case KERN_NO_ACCESS:
+    case EOPNOTSUPP:
+      return EPERM;
+
+    default:
+      return err;
+    }
+}
+
 error_t
 increase_priority (void)
 {
@@ -585,16 +604,19 @@ increase_priority (void)
   if (err)
     goto out;
 
-  err = thread_max_priority (mach_thread_self (), psetcntl, 0);
-  /* If we are running in an unprivileged subhurd, we got a faked
-     privileged processor set port.  This is indeed a kind of
-     permission problem, and we treat it as such.  */
-  if (err == KERN_INVALID_ARGUMENT)
-    err = EPERM;
+  /* The task and thread max priorities are capped by the processor
+     set max priority, so raise the set's ceiling before adjusting our
+     own task priority.  */
+  err = processor_set_max_priority (psetcntl, PROC_PRIORITY, 0);
+  err = priority_permission_error (err);
   if (err)
     goto out;
 
-  err = task_priority (mach_task_self (), 2, 1);
+  /* Raise the task max priority as well as the task priority and all
+     current threads' priorities.  */
+  err = task_max_priority (_hurd_host_priv, mach_task_self (),
+			   PROC_PRIORITY, TRUE, TRUE);
+  err = priority_permission_error (err);
 
  out:
   if (MACH_PORT_VALID (pset))
